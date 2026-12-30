@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <LangVersion>latest</LangVersion>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <!-- USB transports call Windows-only overlapped I/O behind OperatingSystem.IsWindows() guards. -->
+    <NoWarn>$(NoWarn);CA1416</NoWarn>
+    <RootNamespace>HantekDso.Core</RootNamespace>
+    <AssemblyName>HantekDso.Core</AssemblyName>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="Resources\protocol.inf" LogicalName="HantekDso.Core.protocol.inf" />
+    <EmbeddedResource Include="Resources\keyprotocol.inf" LogicalName="HantekDso.Core.keyprotocol.inf" />
+  </ItemGroup>
+
+</Project>

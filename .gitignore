@@ -1,2 +1,33 @@
-﻿**/bin
-**/obj
+﻿# Build outputs
+bin/
+obj/
+publish/
+TestResults/
+*.binlog
+*.log
+
+# Visual Studio / Rider / VS Code
+.vs/
+.idea/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+*.DotSettings.user
+
+# NuGet
+packages/
+*.nupkg
+project.lock.json
+
+# Test / coverage artifacts
+coverage*.xml
+coverage*.json
+*.trx
+*.coverage
+*.coveragexml
+
+# Local scratch
+scratch/
+artifacts/
+tmp/

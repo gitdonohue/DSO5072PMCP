@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "hantek-dso": {
+      "command": "C:\\Projects\\HantekDSO50xxMCP\\src\\HantekDso.Cli\\bin\\Debug\\net10.0\\hantek-dso-mcp.exe",
+      "args": ["mcp", "--device", "simulator"]
+    }
+  }
+}

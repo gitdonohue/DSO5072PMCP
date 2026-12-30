@@ -1,0 +1,39 @@
+<UserControl
+    x:Class="HantekDso.App.Controls.WaveformPlot"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    IsTabStop="False">
+
+    <Border x:Name="Frame"
+            Background="#FF0A1120"
+            BorderBrush="#FF172236"
+            BorderThickness="1"
+            CornerRadius="10"
+            SizeChanged="Frame_SizeChanged">
+        <Grid>
+            <Canvas x:Name="PlotCanvas" IsHitTestVisible="False" />
+
+            <StackPanel x:Name="EmptyPanel"
+                        HorizontalAlignment="Center"
+                        VerticalAlignment="Center"
+                        Spacing="8"
+                        MaxWidth="360">
+                <Border Width="50" Height="50" CornerRadius="25"
+                        Background="#FF102136" HorizontalAlignment="Center">
+                    <TextBlock Text="∿" FontSize="28" Foreground="{StaticResource AccentBrush}"
+                               HorizontalAlignment="Center" VerticalAlignment="Center" Margin="0,-3,0,0" />
+                </Border>
+                <TextBlock x:Name="EmptyTitle"
+                           Text="No oscilloscope connected"
+                           FontSize="16" FontWeight="SemiBold"
+                           Foreground="{StaticResource TextPrimaryBrush}"
+                           HorizontalAlignment="Center" />
+                <TextBlock x:Name="EmptySubtitle"
+                           Text="Connect USB hardware or choose Simulator in the connection panel."
+                           FontSize="12"
+                           Foreground="{StaticResource TextSecondaryBrush}"
+                           TextAlignment="Center" TextWrapping="Wrap" />
+            </StackPanel>
+        </Grid>
+    </Border>
+</UserControl>
