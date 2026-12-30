@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Globalization;
 using System.Text;
 using HantekDso.Core.Analysis;
@@ -5,6 +6,7 @@ using HantekDso.Core.Client;
 using HantekDso.Core.Models;
 using HantekDso.Core.Protocol;
 using HantekDso.Core.Settings;
+using HantekDso.Core.Simulator;
 using HantekDso.Core.Transport;
 
 namespace HantekDso.Core.Services;
@@ -34,12 +36,14 @@ public sealed class ScopeService : IAsyncDisposable
     private ConnectionInfo? _connection;
     private ScopeSettings? _settings;
     private WaveformSnapshot? _lastCapture;
+    private FullBufferSnapshot? _lastFullBuffer;
     private Screenshot? _lastScreenshot;
     private string? _lastError;
     private int _state = (int)ConnectionState.Disconnected;
     private long _lastScreenshotAtUtcTicks;
     private long _captureCounter;
     private long _activityCounter;
+    private int _consecutivePollFailures;
     private bool _disposed;
 
     /// <param name="transportFactory">Optional transport override for embedding and tests; defaults to the USB/simulator catalog.</param>
@@ -62,6 +66,7 @@ public sealed class ScopeService : IAsyncDisposable
     public ConnectionInfo? Connection => Volatile.Read(ref _connection);
     public ScopeSettings? CurrentSettings => Volatile.Read(ref _settings);
     public WaveformSnapshot? LastCapture => Volatile.Read(ref _lastCapture);
+    public FullBufferSnapshot? LastFullBuffer => Volatile.Read(ref _lastFullBuffer);
     public Screenshot? LastScreenshot => Volatile.Read(ref _lastScreenshot);
     public DateTimeOffset? LastScreenshotAt
     {
@@ -170,6 +175,7 @@ public sealed class ScopeService : IAsyncDisposable
                 Volatile.Write(ref _connection, connection);
                 Volatile.Write(ref _settings, settings);
                 Volatile.Write(ref _lastCapture, null);
+                Volatile.Write(ref _lastFullBuffer, null);
                 Volatile.Write(ref _lastScreenshot, null);
                 Volatile.Write(ref _lastScreenshotAtUtcTicks, 0L);
                 Volatile.Write(ref _lastError, null);
@@ -183,6 +189,7 @@ public sealed class ScopeService : IAsyncDisposable
                 Volatile.Write(ref _connection, null);
                 Volatile.Write(ref _settings, null);
                 Volatile.Write(ref _lastCapture, null);
+                Volatile.Write(ref _lastFullBuffer, null);
                 Volatile.Write(ref _lastScreenshot, null);
                 SetState(ConnectionState.Disconnected, ex.Message);
                 AddActivity("Scope", "error", "Connection failed", ex.Message);
@@ -207,6 +214,7 @@ public sealed class ScopeService : IAsyncDisposable
             Volatile.Write(ref _connection, null);
             Volatile.Write(ref _settings, null);
             Volatile.Write(ref _lastCapture, null);
+            Volatile.Write(ref _lastFullBuffer, null);
             Volatile.Write(ref _lastScreenshot, null);
             Volatile.Write(ref _lastScreenshotAtUtcTicks, 0L);
             Volatile.Write(ref _lastError, null);
@@ -341,7 +349,37 @@ public sealed class ScopeService : IAsyncDisposable
                     return (current, $"CH{channel} unchanged.");
                 }
 
-                if (!client.SetFields(changes))
+                // Firmware 3.40 can freeze (screen and USB, requiring a power cycle) when a 0x11
+                // write enables/disables a channel while a side menu is open (upstream documents
+                // this for the S/R and Acquire menus; observed once on a DSO5072P with CH1).
+                // Close the side menu for the duration of a DISP change and restore it afterwards.
+                bool hideMenuForWrite = changes.ContainsKey($"VERT-CH{channel}-DISP") && current.SideMenuVisible;
+                bool accepted;
+                if (hideMenuForWrite)
+                {
+                    client.SetMenuVisible(false);
+                }
+
+                try
+                {
+                    accepted = client.SetFields(changes);
+                }
+                finally
+                {
+                    if (hideMenuForWrite)
+                    {
+                        try
+                        {
+                            client.SetMenuVisible(true);
+                        }
+                        catch (DsoException)
+                        {
+                            // Best-effort restore; never mask the original operation/error.
+                        }
+                    }
+                }
+
+                if (!accepted)
                 {
                     throw new DsoProtocolException("The scope rejected the channel settings write.");
                 }
@@ -886,11 +924,19 @@ public sealed class ScopeService : IAsyncDisposable
                 changed = true;
             }
 
+            Volatile.Write(ref _consecutivePollFailures, 0);
             return Volatile.Read(ref _lastCapture);
         }
-        catch
+        catch (Exception ex)
         {
-            // Polling is best-effort; explicit operations surface errors.
+            // Polling is best-effort; explicit operations surface errors. After three consecutive
+            // failures, record a visible activity warning so a hung scope is not silent.
+            int failures = Interlocked.Increment(ref _consecutivePollFailures);
+            if (failures == 3)
+            {
+                AddActivity("Scope", "error", "Scope stopped responding to live polling", ex.Message + " If it stays unresponsive, power-cycle the scope and reconnect.");
+            }
+
             return Volatile.Read(ref _lastCapture);
         }
         finally
@@ -903,6 +949,338 @@ public sealed class ScopeService : IAsyncDisposable
         }
     }
 
+    // ---- full deep-memory buffer capture ---------------------------------
+
+    // DSO5000P firmware 3.40.0 (210225) globals in /dso.exe, verified on a physical DSO5072P:
+    // the context pointer at 0x0117DE1C points to a table of per-channel buffer pointers at
+    // ctx + 0x38 + channel*8, and 0x00A5C264 holds the current record length in samples
+    // (4,000 / 20,000 / 40,000 for 4K / 20K / 40K). Each buffer holds signed 16-bit counts
+    // (25 per division, including vertical position) plus 64 trailing samples beyond the nominal
+    // depth. The record is centred on the trigger and spans 50 divisions; the on-screen window
+    // is a slice of it.
+    private const uint FirmwareContextPointerGlobal = 0x0117DE1C;
+    private const uint FirmwareRecordCountGlobal = 0x00A5C264;
+    private const uint FirmwareChannelTableOffset = 0x38;
+    private const int FullBufferPaddingSamples = 64;
+    private const byte DebugShellCommand = 0x11;
+
+    /// <summary>
+    /// Captures the complete deep-memory acquisition record (4,000 / 20,000 / 40,000 points per
+    /// enabled channel) rather than only the on-screen window. On real hardware this briefly stops
+    /// the scope (Run/Stop key), reads the scope process's channel buffers from /proc/pid/mem via
+    /// the firmware shell (read-only; a temporary file in /tmp is deleted), and resumes acquisition.
+    /// The simulator returns the full synthetic record its window is sampled from. Serialized with
+    /// all other scope I/O. Requires stock DSO5000P firmware 3.40.0 on hardware.
+    /// </summary>
+    public async Task<FullBufferSnapshot> CaptureFullBufferAsync(string origin = "ui", CancellationToken cancellationToken = default)
+    {
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            (FullBufferSnapshot snapshot, ScopeSettings settings) = await Task.Run(() =>
+            {
+                DsoClient client = RequireClient();
+                ScopeSettings before = client.ReadSettings();
+                FullBufferSnapshot captured = client.Transport is SimulatorTransport simulator
+                    ? CaptureSimulatedFullBuffer(client, simulator.Scope, before, origin)
+                    : CaptureHardwareFullBuffer(client, before, origin);
+                ScopeSettings after = client.ReadSettings();
+                return (captured, after);
+            }, cancellationToken).ConfigureAwait(false);
+
+            Volatile.Write(ref _settings, settings);
+            Volatile.Write(ref _lastFullBuffer, snapshot);
+            Volatile.Write(ref _lastError, null);
+            AddActivity("Scope", "info",
+                $"Captured full {ScopeFormat.DepthName(snapshot.Settings.StoreDepthValue)} buffer — {snapshot.RecordPoints:N0} points per channel ({string.Join(", ", snapshot.Traces.Select(t => t.Label))}).");
+            return snapshot;
+        }
+        finally
+        {
+            _gate.Release();
+            RaiseStateChanged();
+        }
+    }
+
+    private FullBufferSnapshot CaptureSimulatedFullBuffer(DsoClient client, SimulatedScope simulator, ScopeSettings before, string origin)
+    {
+        int expected = before.NominalRecordPoints;
+        if (expected == 0)
+        {
+            throw new DsoUnsupportedException($"Full-buffer capture supports stock memory depths 4K/20K/40K (current depth value {before.StoreDepthValue}).");
+        }
+
+        bool wasRunning = !before.IsStopped;
+        bool stoppedByUs = false;
+        try
+        {
+            if (wasRunning)
+            {
+                client.PressKey("CT-RS-KEY");
+                stoppedByUs = true;
+                ScopeSettings stopped = PollForState(client, s => s.IsStopped, 1500, out _);
+                if (!stopped.IsStopped)
+                {
+                    throw new DsoProtocolException($"The scope did not stop for full-buffer capture (state: {stopped.TriggerStateText}).");
+                }
+            }
+
+            ScopeSettings settings = client.ReadSettings();
+            List<FullBufferTrace> traces = [];
+            for (int channel = 1; channel <= 2; channel++)
+            {
+                if (!settings.ChannelEnabled(channel))
+                {
+                    continue;
+                }
+
+                short[] samples = simulator.CaptureFullRecordSamples(channel - 1);
+                if (samples.Length != expected)
+                {
+                    throw new DsoProtocolException($"The simulator returned {samples.Length:N0} samples for CH{channel}; expected {expected:N0}.");
+                }
+
+                traces.Add(new FullBufferTrace(channel, $"CH{channel}", samples, settings.VoltsPerDiv(channel)));
+            }
+
+            if (traces.Count == 0)
+            {
+                throw new DsoNoDataException("No channels are enabled, so there is no full buffer to capture.");
+            }
+
+            return BuildFullBufferSnapshot(origin, settings, traces, expected);
+        }
+        finally
+        {
+            if (stoppedByUs && wasRunning)
+            {
+                try
+                {
+                    ResumeAfterFullCapture(client);
+                }
+                catch (Exception ex)
+                {
+                    AddActivity("Scope", "warn", "Full-buffer capture could not resume Run", ex.Message);
+                }
+            }
+        }
+    }
+
+    private FullBufferSnapshot CaptureHardwareFullBuffer(DsoClient client, ScopeSettings before, string origin)
+    {
+        if (before.NominalRecordPoints == 0)
+        {
+            throw new DsoUnsupportedException($"Full-buffer capture supports stock memory depths 4K/20K/40K (current depth value {before.StoreDepthValue}).");
+        }
+
+        bool wasRunning = !before.IsStopped;
+        bool stoppedByUs = false;
+        List<string> tempFiles = [];
+        try
+        {
+            ScopeSettings settings = before;
+            if (wasRunning)
+            {
+                bool stopped = false;
+                for (int attempt = 0; attempt < 2 && !stopped; attempt++)
+                {
+                    client.PressKey("CT-RS-KEY");
+                    settings = PollForState(client, s => s.IsStopped, 2000, out _);
+                    stopped = settings.IsStopped;
+                }
+
+                if (!stopped)
+                {
+                    throw new DsoProtocolException($"The scope did not stop for full-buffer capture (state: {settings.TriggerStateText}).");
+                }
+
+                stoppedByUs = true;
+            }
+
+            if (!settings.IsStopped)
+            {
+                throw new DsoProtocolException("Full-buffer capture needs a frozen acquisition, but the scope is still running.");
+            }
+
+            int expected = settings.NominalRecordPoints;
+            if (expected == 0)
+            {
+                throw new DsoUnsupportedException($"Full-buffer capture supports stock memory depths 4K/20K/40K (current depth value {settings.StoreDepthValue}).");
+            }
+
+            string pidText = RunShell(client, "pidof dso.exe").Trim();
+            if (!int.TryParse(pidText, out int pid) || pid <= 1)
+            {
+                throw new DsoUnsupportedException("Could not find the scope application process (pidof dso.exe returned no pid).");
+            }
+
+            uint context = ReadProcessU32(client, pid, FirmwareContextPointerGlobal);
+            if (context < 0x10000 || context >= 0x80000000 || (context & 3) != 0)
+            {
+                throw new DsoUnsupportedException("Full-buffer capture is calibrated for stock DSO5000P firmware 3.40.0; the scope process memory layout did not match.");
+            }
+
+            uint recordPoints = ReadProcessU32(client, pid, FirmwareRecordCountGlobal);
+            if (recordPoints != (uint)expected)
+            {
+                throw new DsoUnsupportedException(
+                    $"Full-buffer capture is calibrated for stock DSO5000P firmware 3.40.0 (expected a {expected:N0}-sample record at {ScopeFormat.DepthName(settings.StoreDepthValue)} depth, found {recordPoints:N0} at the record-count address). The firmware may be a different build, or the scope may not have finished reconfiguring after a depth change.");
+            }
+
+            List<FullBufferTrace> traces = [];
+            for (int channel = 1; channel <= 2; channel++)
+            {
+                if (!settings.ChannelEnabled(channel))
+                {
+                    continue;
+                }
+
+                uint bufferAddress = ReadProcessU32(client, pid, context + FirmwareChannelTableOffset + (uint)((channel - 1) * 8));
+                if (bufferAddress < 0x10000 || bufferAddress >= 0x80000000 || (bufferAddress & 1) != 0)
+                {
+                    throw new DsoUnsupportedException($"The scope's CH{channel} waveform buffer address was not valid (0x{bufferAddress:X8}).");
+                }
+
+                short[] samples = ReadHardwareChannelBuffer(client, pid, channel, bufferAddress, expected, tempFiles);
+                traces.Add(new FullBufferTrace(channel, $"CH{channel}", samples, settings.VoltsPerDiv(channel)));
+            }
+
+            if (traces.Count == 0)
+            {
+                throw new DsoNoDataException("No channels are enabled, so there is no full buffer to capture.");
+            }
+
+            return BuildFullBufferSnapshot(origin, settings, traces, expected);
+        }
+        finally
+        {
+            if (tempFiles.Count > 0)
+            {
+                try
+                {
+                    RunShell(client, "rm -f " + string.Join(" ", tempFiles));
+                }
+                catch
+                {
+                    // Best-effort cleanup of our temporary files.
+                }
+            }
+
+            if (stoppedByUs)
+            {
+                try
+                {
+                    ResumeAfterFullCapture(client);
+                }
+                catch (Exception ex)
+                {
+                    AddActivity("Scope", "warn", "Full-buffer capture could not resume Run", ex.Message);
+                }
+            }
+        }
+    }
+
+    private static short[] ReadHardwareChannelBuffer(DsoClient client, int pid, int channel, uint bufferAddress,
+        int recordPoints, List<string> tempFiles)
+    {
+        int totalSamples = recordPoints + FullBufferPaddingSamples;
+        int byteCount = totalSamples * 2;
+        uint pageStart = bufferAddress & 0xFFFFF000u;
+        int offsetInPage = (int)(bufferAddress - pageStart);
+        int pageCount = (offsetInPage + byteCount + 4095) / 4096;
+        long pageIndex = pageStart / 4096;
+        string remotePath = $"/tmp/hantek_full_ch{channel}.bin";
+        tempFiles.Add(remotePath);
+
+        // The shell copies whole pages from the scope process's memory into a small tmpfs file;
+        // the normal file-read command then transfers it with a verified checksum. Replies from
+        // the shell stay tiny (dd writes no output), which keeps the scope's shell pipe stable.
+        RunShell(client, $"dd if=/proc/{pid}/mem of={remotePath} bs=4096 skip={pageIndex} count={pageCount} 2>/dev/null");
+        byte[] raw;
+        try
+        {
+            raw = client.ReadFile(remotePath);
+        }
+        catch (DsoException ex)
+        {
+            throw new DsoProtocolException($"Could not read the scope's CH{channel} full buffer ({ex.Message}).");
+        }
+
+        if (raw.Length < offsetInPage + byteCount)
+        {
+            throw new DsoProtocolException(
+                $"The scope's CH{channel} full-buffer copy was {raw.Length:N0} bytes; expected at least {offsetInPage + byteCount:N0} bytes.");
+        }
+
+        short[] samples = new short[recordPoints];
+        for (int i = 0; i < recordPoints; i++)
+        {
+            samples[i] = BinaryPrimitives.ReadInt16LittleEndian(raw.AsSpan(offsetInPage + i * 2, 2));
+        }
+
+        return samples;
+    }
+
+    private void ResumeAfterFullCapture(DsoClient client)
+    {
+        for (int attempt = 0; attempt < 2; attempt++)
+        {
+            client.PressKey("CT-RS-KEY");
+            ScopeSettings state = PollForState(client, s => !s.IsStopped, 2000, out _);
+            if (!state.IsStopped)
+            {
+                Volatile.Write(ref _settings, state);
+                return;
+            }
+        }
+
+        throw new DsoProtocolException("The scope did not resume Run after full-buffer capture.");
+    }
+
+    private static string RunShell(DsoClient client, string command, double timeoutMs = 6000)
+    {
+        DsoPacket reply = client.Request(DebugShellCommand, Encoding.UTF8.GetBytes(command), timeoutMs, DsoFrame.MarkDebug, retries: 0);
+        return Encoding.UTF8.GetString(reply.Payload);
+    }
+
+    private static uint ReadProcessU32(DsoClient client, int pid, uint address)
+    {
+        string output = RunShell(client, $"dd if=/proc/{pid}/mem bs=1 skip={address} count=4 2>/dev/null | base64");
+        byte[] bytes;
+        try
+        {
+            bytes = Convert.FromBase64String(output);
+        }
+        catch (FormatException)
+        {
+            throw new DsoProtocolException($"Unexpected reply while reading the scope process's memory at 0x{address:X8}.");
+        }
+
+        if (bytes.Length < 4)
+        {
+            throw new DsoProtocolException($"The scope returned no data while reading process memory at 0x{address:X8}.");
+        }
+
+        return BinaryPrimitives.ReadUInt32LittleEndian(bytes);
+    }
+
+    private FullBufferSnapshot BuildFullBufferSnapshot(string origin, ScopeSettings settings, List<FullBufferTrace> traces, int recordPoints)
+    {
+        long id = Interlocked.Increment(ref _captureCounter);
+        traces.Sort((a, b) => a.Channel.CompareTo(b.Channel));
+        int windowPoints = settings.OnScreenWindowPoints;
+        int windowStart = settings.WindowStartIndex(recordPoints);
+        return new FullBufferSnapshot(
+            $"full-{id:0000}",
+            DateTimeOffset.Now,
+            origin,
+            settings,
+            traces,
+            recordPoints,
+            windowStart,
+            windowPoints);
+    }
+
     private WaveformSnapshot CaptureLocked(DsoClient client, ScopeSettings settings, int source, bool allowFallback, double timeoutSeconds, string origin, bool keepSettings = false)
     {
         if (!keepSettings)
@@ -912,8 +1290,16 @@ public sealed class ScopeService : IAsyncDisposable
 
         try
         {
-            IReadOnlyList<RawWaveform> waves = client.ReadWaveform(source, timeoutSeconds);
-            WaveformSnapshot snapshot = BuildSnapshot(origin, approximate: false, settings, waves);
+            WaveformReadBatch batch = ReadWaveformBatch(client, settings, source, timeoutSeconds);
+            WaveformSnapshot snapshot = BuildSnapshot(origin, approximate: false, settings, batch.Waves, batch.Composite);
+            if (source == DsoCommands.SourceAll)
+            {
+                // A free-running DSO5072P can keep returning only one channel for several reads;
+                // carry the recent trace of the missing enabled channel so the plot does not blink
+                // between CH1 and CH2. It is flagged Composite and recalibrated with current settings.
+                snapshot = FillMissingEnabledChannels(snapshot, settings);
+            }
+
             Volatile.Write(ref _lastCapture, snapshot);
             return snapshot;
         }
@@ -939,7 +1325,185 @@ public sealed class ScopeService : IAsyncDisposable
         }
     }
 
-    private WaveformSnapshot BuildSnapshot(string origin, bool approximate, ScopeSettings settings, IReadOnlyList<RawWaveform> waves)
+    private sealed record WaveformReadBatch(IReadOnlyList<RawWaveform> Waves, bool Composite);
+
+    /// <summary>
+    /// Reads a complete waveform set. A DSO5072P can answer an "all channels" request with only
+    /// one channel per reply, or with no data at all when no combined frame is queued (seen at
+    /// 40K depth with one channel enabled). If channels are missing, fetch each missing enabled
+    /// channel with an explicit single-channel request (source 0/1), polling briefly for the next
+    /// queued frame, and combine them so callers do not see channels alternating snapshot to snapshot.
+    /// </summary>
+    private static WaveformReadBatch ReadWaveformBatch(DsoClient client, ScopeSettings settings, int source, double timeoutSeconds)
+    {
+        if (source != DsoCommands.SourceAll)
+        {
+            return new WaveformReadBatch(client.ReadWaveform(source, timeoutSeconds), false);
+        }
+
+        List<int> expected = [];
+        if (settings.ChannelEnabled(1))
+        {
+            expected.Add(0);
+        }
+
+        if (settings.ChannelEnabled(2))
+        {
+            expected.Add(1);
+        }
+
+        if (expected.Count == 0)
+        {
+            // No physical channel is enabled; this throws DsoNoDataException for screen fallback.
+            return new WaveformReadBatch(client.ReadWaveform(source, timeoutSeconds), false);
+        }
+
+        double effectiveTimeout = Math.Max(0.75, timeoutSeconds);
+        long deadline = System.Diagnostics.Stopwatch.GetTimestamp() + (long)(effectiveTimeout * System.Diagnostics.Stopwatch.Frequency);
+        double RemainingSeconds() => (deadline - System.Diagnostics.Stopwatch.GetTimestamp()) / (double)System.Diagnostics.Stopwatch.Frequency;
+        Dictionary<int, RawWaveform> collected = [];
+        Exception? lastError = null;
+
+        // First try the normal combined request.
+        double initialRemaining = RemainingSeconds();
+        if (initialRemaining > 0.1)
+        {
+            try
+            {
+                IReadOnlyList<RawWaveform> waves = client.ReadWaveform(source, Math.Min(initialRemaining, 5.0));
+                foreach (RawWaveform wave in waves)
+                {
+                    collected[wave.Source] = wave;
+                }
+
+                if (expected.All(collected.ContainsKey))
+                {
+                    // Every enabled channel came from this single acquisition.
+                    return new WaveformReadBatch([.. collected.Values.OrderBy(w => w.Source)], false);
+                }
+            }
+            catch (DsoNoDataException ex)
+            {
+                // A combined frame may not be queued (observed at 40K). Explicit single-channel
+                // requests below can still succeed; remember the error for the final result.
+                lastError = ex;
+            }
+            catch (DsoTimeoutException ex)
+            {
+                lastError = ex;
+            }
+        }
+
+        // Hardware only answers with data when a channel frame is currently queued for display;
+        // a missing channel may need a brief wait for the next acquisition, and an explicit read
+        // can fail fast with DsoNoDataException. Poll a few times within the timeout, then let the
+        // caller carry over a recent trace if the channel still has not produced a frame.
+        for (int pass = 0; pass < 5; pass++)
+        {
+            List<int> missing = [.. expected.Where(channel => !collected.ContainsKey(channel))];
+            if (missing.Count == 0)
+            {
+                break;
+            }
+
+            if (pass > 0)
+            {
+                Thread.Sleep(150);
+            }
+
+            foreach (int missingSource in missing)
+            {
+                double remaining = RemainingSeconds();
+                if (remaining <= 0.1)
+                {
+                    break;
+                }
+
+                try
+                {
+                    IReadOnlyList<RawWaveform> single = client.ReadWaveform(missingSource, Math.Min(remaining, 1.5));
+                    foreach (RawWaveform wave in single)
+                    {
+                        collected[wave.Source] = wave;
+                    }
+                }
+                catch (DsoNoDataException ex)
+                {
+                    lastError = ex;
+                }
+                catch (DsoTimeoutException ex)
+                {
+                    lastError = ex;
+                }
+            }
+        }
+
+        if (collected.Count == 0)
+        {
+            if (lastError is DsoNoDataException noData)
+            {
+                throw noData;
+            }
+
+            throw lastError ?? new DsoNoDataException("The scope returned no waveform data for the enabled channels.");
+        }
+
+        // A combined snapshot is marked Composite because all traces did not arrive in one reply.
+        return new WaveformReadBatch([.. collected.Values.OrderBy(w => w.Source)], collected.Count > 1);
+    }
+
+    /// <summary>
+    /// If the scope still did not return every enabled channel, reuse the most recent trace for a
+    /// missing channel (within 15 s) and recalibrate it with the current settings. This is only a
+    /// display continuity fallback for partial free-running reads; the snapshot is marked Composite.
+    /// </summary>
+    private WaveformSnapshot FillMissingEnabledChannels(WaveformSnapshot snapshot, ScopeSettings settings)
+    {
+        WaveformSnapshot? previous = Volatile.Read(ref _lastCapture);
+        if (previous is null || snapshot.Timestamp - previous.Timestamp > TimeSpan.FromSeconds(15))
+        {
+            return snapshot;
+        }
+
+        List<WaveformTrace> traces = [.. snapshot.Traces];
+        bool added = false;
+        foreach (int channel in new[] { 1, 2 })
+        {
+            if (!settings.ChannelEnabled(channel) || traces.Any(t => t.Channel == channel))
+            {
+                continue;
+            }
+
+            WaveformTrace? old = previous.Traces.FirstOrDefault(t => t.Channel == channel && t.RawSamples.Length > 0);
+            if (old is null)
+            {
+                continue;
+            }
+
+            double[] time = settings.TimeAxis(old.RawSamples.Length);
+            double[] volts = settings.ToVolts(channel, old.RawSamples);
+            traces.Add(new WaveformTrace(
+                channel,
+                $"CH{channel}",
+                old.RawSamples,
+                time,
+                volts,
+                settings.SampleInterval(old.RawSamples.Length),
+                settings.VoltsPerDiv(channel),
+                SignalMeasurementEngine.Measure(time, volts)));
+            added = true;
+        }
+
+        if (!added)
+        {
+            return snapshot;
+        }
+
+        traces.Sort((a, b) => a.Channel.CompareTo(b.Channel));
+        return snapshot with { Traces = traces, Composite = true };
+    }
+
+    private WaveformSnapshot BuildSnapshot(string origin, bool approximate, ScopeSettings settings, IReadOnlyList<RawWaveform> waves, bool composite = false)
     {
         List<WaveformTrace> traces = [];
         foreach (RawWaveform wave in waves)
@@ -960,7 +1524,7 @@ public sealed class ScopeService : IAsyncDisposable
                 measurements));
         }
 
-        return CreateSnapshot(origin, approximate, settings, traces);
+        return CreateSnapshot(origin, approximate, settings, traces, composite);
     }
 
     private WaveformSnapshot? BuildScreenSnapshot(ScopeSettings settings, Screenshot screenshot)
@@ -990,11 +1554,11 @@ public sealed class ScopeService : IAsyncDisposable
         return traces.Count == 0 ? null : CreateSnapshot("screen-fallback", approximate: true, settings, traces);
     }
 
-    private WaveformSnapshot CreateSnapshot(string origin, bool approximate, ScopeSettings settings, List<WaveformTrace> traces)
+    private WaveformSnapshot CreateSnapshot(string origin, bool approximate, ScopeSettings settings, List<WaveformTrace> traces, bool composite = false)
     {
         long id = Interlocked.Increment(ref _captureCounter);
         string captureId = $"cap-{id:0000}";
-        WaveformSnapshot snapshot = new(captureId, DateTimeOffset.Now, origin, approximate, settings, traces);
+        WaveformSnapshot snapshot = new(captureId, DateTimeOffset.Now, origin, approximate, settings, traces, composite);
         Volatile.Write(ref _lastCapture, snapshot);
         return snapshot;
     }

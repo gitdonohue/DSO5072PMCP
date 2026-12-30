@@ -1,0 +1,32 @@
+; Local WinUSB binding for the Hantek DSO5000P series rear USB device port.
+; Uses Microsoft's inbox WinUSB driver; this INF only describes the device.
+[Version]
+Signature="$Windows NT$"
+Class=USBDevice
+ClassGuid={88bae032-5a81-49f0-bc3d-a4ff138216d6}
+Provider=%VendorName%
+CatalogFile=HantekDsoWinUsb.cat
+DriverVer=12/30/2026,1.0.0.0
+PnpLockdown=1
+
+[Manufacturer]
+%VendorName% = HantekDevice, NTamd64
+
+[HantekDevice.NTamd64]
+%DeviceName% = USB_Install, USB\VID_049F&PID_505A
+
+[USB_Install]
+Include = winusb.inf
+Needs = WINUSB.NT
+
+[USB_Install.HW]
+Include = winusb.inf
+Needs = WINUSB.NT.HW
+
+[USB_Install.Services]
+Include = winusb.inf
+Needs = WINUSB.NT.Services
+
+[Strings]
+VendorName = "Hantek DSO (local WinUSB package)"
+DeviceName = "Hantek DSO5000 series oscilloscope (WinUSB)"

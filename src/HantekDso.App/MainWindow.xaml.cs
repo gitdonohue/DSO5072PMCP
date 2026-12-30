@@ -43,8 +43,21 @@ public sealed partial class MainWindow : Window
     private int _metricChannel = 1;
     private int _ch1ScaleProbe = -1;
     private int _ch2ScaleProbe = -1;
-    private WaveformSnapshot? _shownCapture;
+    private WaveformSnapshot? _shownPlotSnapshot;
     private Screenshot? _shownScreenshot;
+    private FullBufferSnapshot? _shownFullBuffer;
+    private FullBufferSnapshot? _overviewFullBuffer;
+    private FullBufferSnapshot? _shownSliceFull;
+    private WaveformSnapshot? _shownSlice;
+    private int _shownSliceStart = -1;
+    private int _shownSlicePointCount;
+    private int _fullViewStart;
+    private int _fullViewPointCount;
+    private bool _browsingFullBuffer;
+    private bool _fullCaptureInFlight;
+    private int _autoFullCaptureDepth = -1;
+    private int _lastUiDepth = -1;
+    private DateTimeOffset _lastDepthChangeAt = DateTimeOffset.MinValue;
     private IReadOnlyList<DeviceOption> _deviceOptions = [];
 
     public MainWindow()
@@ -52,6 +65,8 @@ public sealed partial class MainWindow : Window
         _host = App.Host;
         InitializeComponent();
         ConfigureWindow();
+        BufferOverviewControl.ViewChanged += BufferOverview_ViewChanged;
+        BufferOverviewControl.ResetRequested += BufferOverview_ResetRequested;
         RootGrid.Loaded += (_, _) => ApplyInitialWindowBounds();
         // A ScrollViewer measures its content with infinite width when horizontal scrolling is enabled,
         // which lets the centre star column grow past the viewport. Pin the content to the viewport
@@ -289,8 +304,16 @@ public sealed partial class MainWindow : Window
             await RunUiActionAsync(async () =>
             {
                 await _host.Scope.DisconnectAsync();
-                _shownCapture = null;
+                _shownPlotSnapshot = null;
                 _shownScreenshot = null;
+                _shownFullBuffer = null;
+                _overviewFullBuffer = null;
+                _shownSlice = null;
+                _shownSliceFull = null;
+                _browsingFullBuffer = false;
+                _autoFullCaptureDepth = -1;
+                _lastUiDepth = -1;
+                _lastDepthChangeAt = DateTimeOffset.MinValue;
             });
             return;
         }
@@ -339,6 +362,12 @@ public sealed partial class MainWindow : Window
             {
                 AppLog.Write("Initial screenshot failed: " + ex.Message);
             }
+
+            ScopeSettings? initialSettings = _host.Scope.CurrentSettings;
+            if (initialSettings is not null && initialSettings.StoreDepthValue > 0)
+            {
+                await CaptureFullBufferUiCoreAsync();
+            }
         }
         finally
         {
@@ -377,18 +406,55 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private void CopyText(string text)
+    /// <summary>
+    /// Copies text to the Windows clipboard without letting a transient clipboard lock crash the
+    /// app. OpenClipboard can fail with 0x800401D0 when another process (clipboard history,
+    /// password manager, remote desktop, browser, etc.) is using the clipboard; retry briefly and
+    /// surface an InfoBar instead of throwing out of the click handler.
+    /// </summary>
+    private bool TryCopyText(string text)
     {
-        DataPackage package = new();
-        package.SetText(text);
-        Clipboard.SetContent(package);
-        Clipboard.Flush();
+        Exception? lastError = null;
+        for (int attempt = 0; attempt < 3; attempt++)
+        {
+            try
+            {
+                DataPackage package = new();
+                package.SetText(text);
+                Clipboard.SetContent(package);
+                try
+                {
+                    Clipboard.Flush();
+                }
+                catch (Exception flushError)
+                {
+                    // Content is already on the clipboard; flushing only keeps it after exit.
+                    AppLog.Write($"Clipboard.Flush warning (ignored): {flushError.Message}");
+                }
+
+                return true;
+            }
+            catch (Exception ex)
+            {
+                lastError = ex;
+                AppLog.Write($"Clipboard copy attempt {attempt + 1} failed: {ex.Message}");
+                if (attempt < 2)
+                {
+                    Thread.Sleep(60);
+                }
+            }
+        }
+
+        ShowMessage(InfoBarSeverity.Error, "Clipboard unavailable", "Windows did not allow access to the clipboard. Please try copying again. " + lastError?.Message);
+        return false;
     }
 
     private void McpCopyUrlButton_Click(object sender, RoutedEventArgs e)
     {
-        CopyText(_host.Mcp.Url);
-        ShowMessage(InfoBarSeverity.Success, "MCP URL copied", _host.Mcp.Url);
+        if (TryCopyText(_host.Mcp.Url))
+        {
+            ShowMessage(InfoBarSeverity.Success, "MCP URL copied", _host.Mcp.Url);
+        }
     }
 
     private void McpCopyConfigButton_Click(object sender, RoutedEventArgs e)
@@ -403,8 +469,10 @@ public sealed partial class MainWindow : Window
               }
             }
             """;
-        CopyText(config);
-        ShowMessage(InfoBarSeverity.Success, "MCP config copied", "Paste this JSON into your MCP client's server configuration.");
+        if (TryCopyText(config))
+        {
+            ShowMessage(InfoBarSeverity.Success, "MCP config copied", "Paste this JSON into your MCP client's server configuration.");
+        }
     }
 
     private async void McpToggleButton_Click(object sender, RoutedEventArgs e)
@@ -510,6 +578,98 @@ public sealed partial class MainWindow : Window
         });
     }
 
+    private async void FullBufferButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_actionBusy)
+        {
+            return;
+        }
+
+        await RunUiActionAsync(CaptureFullBufferUiCoreAsync);
+    }
+
+    private async Task CaptureFullBufferUiCoreAsync()
+    {
+        _autoFullCaptureDepth = _host.Scope.CurrentSettings?.StoreDepthValue ?? -1;
+        _fullCaptureInFlight = true;
+        SyncUiFromState();
+        try
+        {
+            await _host.Scope.CaptureFullBufferAsync("ui");
+        }
+        catch (Exception ex)
+        {
+            AppLog.Write("Full-buffer capture failed: " + ex);
+            _host.Scope.AddActivity("UI", "error", "Full-buffer capture failed", ex.Message);
+            ShowMessage(InfoBarSeverity.Warning, "Full buffer", ex.Message);
+        }
+        finally
+        {
+            _fullCaptureInFlight = false;
+        }
+    }
+
+    private void MaybeAutoCaptureFullBuffer()
+    {
+        if (_actionBusy || _fullCaptureInFlight || !_host.Scope.IsConnected)
+        {
+            return;
+        }
+
+        ScopeSettings? settings = _host.Scope.CurrentSettings;
+        if (settings is null || settings.StoreDepthValue <= 0)
+        {
+            return;
+        }
+
+        FullBufferSnapshot? full = _host.Scope.LastFullBuffer;
+        bool freshForDepth = full is not null
+            && full.Settings.StoreDepthValue == settings.StoreDepthValue
+            && full.Timestamp >= _lastDepthChangeAt;
+        if (freshForDepth || _autoFullCaptureDepth == settings.StoreDepthValue)
+        {
+            return;
+        }
+
+        _autoFullCaptureDepth = settings.StoreDepthValue;
+        _ = RunUiActionAsync(CaptureFullBufferUiCoreAsync);
+    }
+
+    private void BufferOverview_ViewChanged(object? sender, ViewWindowChangedEventArgs e)
+    {
+        FullBufferSnapshot? full = _overviewFullBuffer;
+        if (full is null || full.RecordPoints <= 0)
+        {
+            return;
+        }
+
+        int pointCount = Math.Clamp((int)Math.Round(e.Span * full.RecordPoints), 2, full.RecordPoints);
+        int start = Math.Clamp((int)Math.Round(e.Start * full.RecordPoints), 0, full.RecordPoints - pointCount);
+        if (start == _fullViewStart && pointCount == _fullViewPointCount && _browsingFullBuffer)
+        {
+            return;
+        }
+
+        _fullViewStart = start;
+        _fullViewPointCount = pointCount;
+        _browsingFullBuffer = true;
+        SyncUiFromState();
+    }
+
+    private void BufferOverview_ResetRequested(object? sender, EventArgs e)
+    {
+        FullBufferSnapshot? full = _overviewFullBuffer;
+        if (full is null)
+        {
+            return;
+        }
+
+        _fullViewStart = full.WindowStartIndex;
+        _fullViewPointCount = full.WindowPointCount;
+        _browsingFullBuffer = false;
+        SyncUiFromState();
+    }
+
     private void ExportCsvButton_Click(object sender, RoutedEventArgs e)
     {
         try
@@ -540,6 +700,7 @@ public sealed partial class MainWindow : Window
         try
         {
             await _host.Scope.PollAsync();
+            MaybeAutoCaptureFullBuffer();
         }
         catch (Exception ex)
         {
@@ -947,7 +1108,14 @@ public sealed partial class MainWindow : Window
         }
 
         string depthName = DepthNames[depthIndex];
-        await RunUiActionAsync(() => _host.Scope.SetAcquisitionAsync(new AcquisitionUpdate(MemoryDepth: depthName)));
+        await RunUiActionAsync(async () =>
+        {
+            ScopeSettings updated = await _host.Scope.SetAcquisitionAsync(new AcquisitionUpdate(MemoryDepth: depthName));
+            if (updated.StoreDepthValue > 0 && updated.StoreDepthValue == ScopeTables.StoreDepthValues[depthIndex])
+            {
+                await CaptureFullBufferUiCoreAsync();
+            }
+        });
     }
 
     private async void MenuVisibleToggle_Toggled(object sender, RoutedEventArgs e)
@@ -1068,18 +1236,96 @@ public sealed partial class MainWindow : Window
                 ? $"{connection?.DeviceName} · live edits use verified-safe fields"
                 : state == ConnectionState.Connecting ? "Connecting to oscilloscope…" : "Connect a scope to edit settings";
 
-            // Waveform and trigger pill.
-            if (connected && snapshot is not null)
+            // Track depth changes so a full buffer from an older depth is never shown as current.
+            if (connected && settings is not null)
             {
-                if (!ReferenceEquals(_shownCapture, snapshot))
+                if (_lastUiDepth != settings.StoreDepthValue)
                 {
-                    WaveformPlotControl.ShowSnapshot(snapshot);
-                    _shownCapture = snapshot;
+                    _lastUiDepth = settings.StoreDepthValue;
+                    _lastDepthChangeAt = DateTimeOffset.Now;
+                    _autoFullCaptureDepth = -1;
+                    _browsingFullBuffer = false;
                 }
             }
             else
             {
-                _shownCapture = null;
+                _lastUiDepth = -1;
+            }
+
+            // Full-buffer overview strip (shown for 20K/40K when a capture matching the depth is available).
+            FullBufferSnapshot? fullBuffer = scope.LastFullBuffer;
+            if (!ReferenceEquals(_shownFullBuffer, fullBuffer))
+            {
+                _shownFullBuffer = fullBuffer;
+                _shownSlice = null;
+                _shownSliceFull = null;
+                _shownSliceStart = -1;
+                if (fullBuffer is not null)
+                {
+                    _fullViewStart = fullBuffer.WindowStartIndex;
+                    _fullViewPointCount = fullBuffer.WindowPointCount;
+                    _browsingFullBuffer = false;
+                }
+            }
+
+            bool deepMemory = connected && settings is not null && settings.StoreDepthValue > 0;
+            bool showOverview = deepMemory
+                && fullBuffer is not null
+                && fullBuffer.Settings.StoreDepthValue == settings!.StoreDepthValue
+                && fullBuffer.Timestamp >= _lastDepthChangeAt;
+            FullBufferSnapshot? overviewFull = showOverview ? fullBuffer : null;
+            if (!ReferenceEquals(_overviewFullBuffer, overviewFull))
+            {
+                _overviewFullBuffer = overviewFull;
+                if (overviewFull is null)
+                {
+                    _browsingFullBuffer = false;
+                }
+                else
+                {
+                    _fullViewStart = overviewFull.WindowStartIndex;
+                    _fullViewPointCount = overviewFull.WindowPointCount;
+                    _browsingFullBuffer = false;
+                }
+
+                BufferOverviewControl.SetFullBuffer(overviewFull, _fullViewStart, _fullViewPointCount);
+            }
+            else if (overviewFull is not null)
+            {
+                BufferOverviewControl.SetView(_fullViewStart, _fullViewPointCount);
+            }
+
+            BufferOverviewControl.Visibility = overviewFull is not null ? Visibility.Visible : Visibility.Collapsed;
+
+            // Main plot: the live on-screen window, or the slice currently browsed in the full buffer.
+            WaveformSnapshot? displayedSnapshot = snapshot;
+            if (connected && snapshot is not null)
+            {
+                if (_browsingFullBuffer && overviewFull is not null)
+                {
+                    if (!ReferenceEquals(_shownSliceFull, overviewFull)
+                        || _shownSliceStart != _fullViewStart
+                        || _shownSlicePointCount != _fullViewPointCount
+                        || _shownSlice is null)
+                    {
+                        _shownSlice = overviewFull.SliceToSnapshot(_fullViewStart, _fullViewPointCount, computeMeasurements: false);
+                        _shownSliceFull = overviewFull;
+                        _shownSliceStart = _fullViewStart;
+                        _shownSlicePointCount = _fullViewPointCount;
+                    }
+
+                    displayedSnapshot = _shownSlice;
+                }
+
+                if (displayedSnapshot is not null && !ReferenceEquals(_shownPlotSnapshot, displayedSnapshot))
+                {
+                    WaveformPlotControl.ShowSnapshot(displayedSnapshot);
+                    _shownPlotSnapshot = displayedSnapshot;
+                }
+            }
+            else
+            {
+                _shownPlotSnapshot = null;
                 if (state == ConnectionState.Connecting)
                 {
                     WaveformPlotControl.ShowEmpty("Connecting…", "Opening the oscilloscope connection.");
@@ -1095,7 +1341,20 @@ public sealed partial class MainWindow : Window
             }
 
             UpdateTriggerPill(connected, settings);
-            ApproxBadge.Visibility = snapshot?.Approximate == true ? Visibility.Visible : Visibility.Collapsed;
+            ApproxBadge.Visibility = displayedSnapshot?.Approximate == true ? Visibility.Visible : Visibility.Collapsed;
+            CompositeBadge.Visibility = displayedSnapshot?.Composite == true && displayedSnapshot.Approximate != true ? Visibility.Visible : Visibility.Collapsed;
+
+            // Surface deep-memory settings on the main waveform screen: only 20K and 40K
+            // (wire values 2 and 4) get a badge; the default 4K stays uncluttered.
+            DepthBadge.Visibility = deepMemory ? Visibility.Visible : Visibility.Collapsed;
+            if (deepMemory)
+            {
+                DepthBadgeText.Text = $"MEMORY · {ScopeFormat.DepthName(settings!.StoreDepthValue)}";
+            }
+
+            FullBufferButton.Visibility = deepMemory ? Visibility.Visible : Visibility.Collapsed;
+            FullBufferButton.IsEnabled = editable && !_fullCaptureInFlight;
+
             CaptureMetaText.Text = snapshot is null
                 ? "No capture"
                 : $"{snapshot.CaptureId} · {snapshot.Timestamp:HH:mm:ss} · {string.Join(" / ", snapshot.Traces.Select(t => t.Label))}";

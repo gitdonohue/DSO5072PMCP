@@ -145,6 +145,33 @@ public class ClientTests
     }
 
     [Fact]
+    public void KeyDrivenSetters_WorkRepeatedlyWhenSideMenuWasHidden()
+    {
+        // Regression for real DSO5072P behaviour: after a key-driven change restores the side
+        // menu to hidden, CONTROL-MENUID keeps pointing at the menu that was used. A second
+        // change must re-show that menu (soft keys are ignored while hidden) rather than blindly
+        // pressing the menu key again.
+        (DsoClient client, _) = Create();
+        using (client)
+        {
+            Assert.True(client.SetMenuVisible(false));
+
+            Assert.Equal(1, client.SetTriggerMode(1));
+            Assert.Equal(0, client.SetTriggerMode(0));
+            ScopeSettings afterTrigger = client.ReadSettings();
+            Assert.Equal(0, afterTrigger.TriggerModeIndex);
+            Assert.False(afterTrigger.SideMenuVisible);
+
+            Assert.Equal(1, client.SetAcquireMode(1));
+            Assert.Equal(2, client.SetAcquireMode(2));
+            Assert.Equal(0, client.SetAcquireMode(0));
+            ScopeSettings afterAcquire = client.ReadSettings();
+            Assert.Equal(0, afterAcquire.AcquireModeIndex);
+            Assert.False(afterAcquire.SideMenuVisible);
+        }
+    }
+
+    [Fact]
     public void SetAverages_RequiresAverageMode()
     {
         (DsoClient client, _) = Create();

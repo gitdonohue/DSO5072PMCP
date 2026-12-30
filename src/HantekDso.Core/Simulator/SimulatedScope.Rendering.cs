@@ -20,6 +20,60 @@ public sealed partial class SimulatedScope
     private static readonly (byte R, byte G, byte B) GreenColor = (52, 211, 153);
     private static readonly (byte R, byte G, byte B) RedColor = (248, 113, 113);
 
+    /// <summary>
+    /// Generates one channel's complete acquisition record as signed 16-bit counts (25 per division,
+    /// including vertical position). The record is centred on the trigger and spans 50 divisions
+    /// (4,000 / 20,000 / 40,000 points for 4K / 20K / 40K depth).
+    /// </summary>
+    private short[] GenerateFullRecordSamples(int channel, long seed)
+    {
+        int depth = GetInt("ACQURIE-STORE-DEPTH");
+        double pointsPerDiv = depth switch
+        {
+            2 => 400.0,
+            4 => 800.0,
+            _ => 200.0,
+        };
+        int recordPoints = depth switch
+        {
+            2 => 20000,
+            4 => 40000,
+            _ => 4000,
+        };
+        int tbIndex = Math.Clamp(GetInt("HORIZ-TB"), 0, ScopeTables.TimebaseSecondsPerDiv.Length - 1);
+        double secondsPerDiv = ScopeTables.TimebaseSecondsPerDiv[tbIndex];
+        double dt = secondsPerDiv / pointsPerDiv;
+
+        int sourceChannel = channel == 2 ? 1 : channel;
+        int vbIndex = Math.Clamp(GetInt($"VERT-CH{sourceChannel + 1}-VB"), 0, ScopeTables.VoltsPerDiv.Length - 1);
+        int probeIndex = Math.Clamp(GetInt($"VERT-CH{sourceChannel + 1}-PROBE"), 0, ScopeTables.ProbeFactors.Length - 1);
+        double voltsPerDiv = ScopeTables.VoltsPerDiv[vbIndex] * ScopeTables.ProbeFactors[probeIndex];
+        int position = (int)Get($"VERT-CH{sourceChannel + 1}-POS");
+
+        short[] samples = new short[recordPoints];
+        for (int i = 0; i < recordPoints; i++)
+        {
+            double time = (i - recordPoints / 2.0) * dt;
+            double volts = channel == 2
+                ? (SignalVolts(0, time, seed) + SignalVolts(1, time, seed)) / 2.0
+                : SignalVolts(channel, time, seed);
+            double counts = volts / voltsPerDiv * ScopeTables.CountsPerDivision + position;
+            samples[i] = (short)Math.Clamp((int)Math.Round(counts, MidpointRounding.AwayFromZero), short.MinValue, short.MaxValue);
+        }
+
+        return samples;
+    }
+
+    /// <summary>Simulator support: full acquisition record for a physical channel (0 = CH1, 1 = CH2) using the current (frozen if stopped) seed.</summary>
+    public short[] CaptureFullRecordSamples(int sourceChannel)
+    {
+        lock (_sync)
+        {
+            long seed = _frozen ? _frozenSeed : _acquisitionSeed;
+            return GenerateFullRecordSamples(sourceChannel, seed);
+        }
+    }
+
     private sbyte[] GenerateChannelSamples(int channel, long seed)
     {
         int depth = GetInt("ACQURIE-STORE-DEPTH");
@@ -30,30 +84,25 @@ public sealed partial class SimulatedScope
             _ => 200.0,
         };
         double screenDivisions = GetInt("CONTROL-DISP-MENU") == 1 ? 16.0 : 19.2;
-        int count = (int)Math.Round(pointsPerDiv * screenDivisions, MidpointRounding.AwayFromZero);
+        int windowPoints = (int)Math.Round(pointsPerDiv * screenDivisions, MidpointRounding.AwayFromZero);
+        int recordPoints = depth switch
+        {
+            2 => 20000,
+            4 => 40000,
+            _ => 4000,
+        };
         int tbIndex = Math.Clamp(GetInt("HORIZ-TB"), 0, ScopeTables.TimebaseSecondsPerDiv.Length - 1);
         double secondsPerDiv = ScopeTables.TimebaseSecondsPerDiv[tbIndex];
+        double dt = secondsPerDiv / pointsPerDiv;
         double triggerOffset = Get("HORIZ-TRIGTIME") * 1e-12;
+        int windowStart = (int)Math.Round((recordPoints - windowPoints) / 2.0 + (dt > 0 ? triggerOffset / dt : 0), MidpointRounding.AwayFromZero);
+        windowStart = Math.Clamp(windowStart, 0, Math.Max(0, recordPoints - windowPoints));
 
-        int sourceChannel = channel == 2 ? 1 : channel;
-        int vbIndex = Math.Clamp(GetInt($"VERT-CH{sourceChannel + 1}-VB"), 0, ScopeTables.VoltsPerDiv.Length - 1);
-        int probeIndex = Math.Clamp(GetInt($"VERT-CH{sourceChannel + 1}-PROBE"), 0, ScopeTables.ProbeFactors.Length - 1);
-        double voltsPerDiv = ScopeTables.VoltsPerDiv[vbIndex] * ScopeTables.ProbeFactors[probeIndex];
-        int position = (int)Get($"VERT-CH{sourceChannel + 1}-POS");
-        if (channel == 2 && GetInt("MATH-DISP") == 0)
+        short[] full = GenerateFullRecordSamples(channel, seed);
+        sbyte[] samples = new sbyte[windowPoints];
+        for (int i = 0; i < windowPoints; i++)
         {
-            // Math samples are still generated for completeness when requested explicitly.
-        }
-
-        sbyte[] samples = new sbyte[count];
-        for (int i = 0; i < count; i++)
-        {
-            double time = ((i - count / 2.0) / pointsPerDiv) * secondsPerDiv + triggerOffset;
-            double volts = channel == 2
-                ? (SignalVolts(0, time, seed) + SignalVolts(1, time, seed)) / 2.0
-                : SignalVolts(channel, time, seed);
-            double counts = volts / voltsPerDiv * ScopeTables.CountsPerDivision + position;
-            samples[i] = (sbyte)Math.Clamp((int)Math.Round(counts, MidpointRounding.AwayFromZero), -127, 127);
+            samples[i] = (sbyte)Math.Clamp((int)full[windowStart + i], -127, 127);
         }
 
         return samples;

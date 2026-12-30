@@ -24,6 +24,7 @@ public sealed class SimulatorTransport : IScopeTransport
     public int InterRequestGapMs => 0;
     public int SettingsWriteSettleMs => 0;
     public int KeyReadbackDelayMs => 0;
+    public SimulatedScope Scope => _scope;
 
     public void Open()
     {

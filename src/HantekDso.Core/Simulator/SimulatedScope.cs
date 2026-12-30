@@ -29,6 +29,20 @@ public sealed partial class SimulatedScope
     /// <summary>Test hook: when true, waveform reads report no data (as a stopped scope does).</summary>
     public bool RefuseWaveformReads { get; set; }
 
+    /// <summary>
+    /// Test hook: when true, "all channels" waveform reads return only one channel at a time,
+    /// alternating CH1 and CH2, as observed on a free-running physical DSO5072P.
+    /// </summary>
+    public bool SingleChannelPerAllReads { get; set; }
+
+    /// <summary>
+    /// Test hook: when true, "all channels" waveform reads report no data while explicit
+    /// single-channel reads still work (observed on hardware at 40K depth).
+    /// </summary>
+    public bool FailCombinedReads { get; set; }
+
+    private long _partialAllReadCounter;
+
     public byte[] GetSettingsBytes()
     {
         lock (_sync)
@@ -209,10 +223,23 @@ public sealed partial class SimulatedScope
                 {
                     frames.Add(DsoFrame.Build(0x82, [DsoCommands.SubError, (byte)channel], marker));
                 }
+
+                frames.Add(DsoFrame.Build(0x82, [DsoCommands.SubEnd, source], marker));
             }
             else
             {
+                // Real hardware sends only the error frame (no SUB_END) for an empty single-source reply.
                 frames.Add(DsoFrame.Build(0x82, [DsoCommands.SubError, source], marker));
+            }
+
+            return frames;
+        }
+
+        if (source == DsoCommands.SourceAll && FailCombinedReads)
+        {
+            for (int channel = 0; channel <= 2; channel++)
+            {
+                frames.Add(DsoFrame.Build(0x82, [DsoCommands.SubError, (byte)channel], marker));
             }
 
             frames.Add(DsoFrame.Build(0x82, [DsoCommands.SubEnd, source], marker));
@@ -222,6 +249,25 @@ public sealed partial class SimulatedScope
         long seed = CurrentOrNextSeed(source);
         if (source == DsoCommands.SourceAll)
         {
+            if (SingleChannelPerAllReads)
+            {
+                int picked = (int)(_partialAllReadCounter++ % 2);
+                for (int channel = 0; channel <= 2; channel++)
+                {
+                    if (channel == picked && ChannelHasData(channel))
+                    {
+                        AppendChannelStream(frames, channel, source, seed, marker);
+                    }
+                    else
+                    {
+                        frames.Add(DsoFrame.Build(0x82, [DsoCommands.SubError, (byte)channel], marker));
+                    }
+                }
+
+                frames.Add(DsoFrame.Build(0x82, [DsoCommands.SubEnd, source], marker));
+                return frames;
+            }
+
             for (int channel = 0; channel <= 2; channel++)
             {
                 if (ChannelHasData(channel))
@@ -247,11 +293,15 @@ public sealed partial class SimulatedScope
             if (channel >= 0 && ChannelHasData(channel))
             {
                 AppendChannelStream(frames, channel, source, seed, marker);
+                frames.Add(DsoFrame.Build(0x82, [DsoCommands.SubEnd, source], marker));
             }
             else
             {
+                // Empty single-source reply: error frame only, no SUB_END (matches DSO5072P hardware).
                 frames.Add(DsoFrame.Build(0x82, [DsoCommands.SubError, (byte)Math.Max(channel, 0)], marker));
             }
+
+            return frames;
         }
 
         frames.Add(DsoFrame.Build(0x82, [DsoCommands.SubEnd, source], marker));
@@ -505,6 +555,12 @@ public sealed partial class SimulatedScope
 
     private void HandleSoftKey(int key)
     {
+        // Real hardware ignores the six side-menu soft keys while the menu is hidden.
+        if (GetInt("CONTROL-DISP-MENU") != 1)
+        {
+            return;
+        }
+
         int menu = GetInt("CONTROL-MENUID");
         switch (menu)
         {

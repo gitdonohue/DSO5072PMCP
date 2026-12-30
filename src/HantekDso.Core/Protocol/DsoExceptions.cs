@@ -55,3 +55,9 @@ public sealed class DsoNotConnectedException : DsoException
 {
     public DsoNotConnectedException(string message = "No oscilloscope is connected. Use connect_scope first.") : base(message) { }
 }
+
+/// <summary>The connected firmware/transport does not support a requested operation (for example full-buffer capture on an unknown build).</summary>
+public sealed class DsoUnsupportedException : DsoException
+{
+    public DsoUnsupportedException(string message) : base(message) { }
+}

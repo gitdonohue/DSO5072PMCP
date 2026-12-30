@@ -327,6 +327,14 @@ public sealed class DsoClient : IDisposable
 
     public void OpenMenu(string menuKey, int menuId, double timeoutSeconds = 2.0)
     {
+        // A previous key-driven change can leave the scope's internal CONTROL-MENUID pointing at
+        // this menu even though its side panel was hidden again. Pressing the menu key in that
+        // state can close/toggle it on hardware, so only press the key when another menu is active.
+        if (ReadSettings().MenuId == menuId)
+        {
+            return;
+        }
+
         PressKey(menuKey);
         long deadline = Stopwatch.GetTimestamp() + MsToTicks(timeoutSeconds * 1000.0);
         while (Stopwatch.GetTimestamp() < deadline)
@@ -356,6 +364,13 @@ public sealed class DsoClient : IDisposable
 
         bool wasVisible = settings.SideMenuVisible;
         OpenMenu("TG-MENU-KEY", TriggerMenuId);
+        // Soft keys are ignored while the side menu is hidden. Make sure the active menu is
+        // actually shown before pressing FN-4, then restore the caller's visibility.
+        if (!MenuVisible())
+        {
+            SetMenuVisible(true);
+        }
+
         int current = settings.TriggerModeIndex;
         try
         {
@@ -458,6 +473,11 @@ public sealed class DsoClient : IDisposable
 
         bool wasVisible = settings.SideMenuVisible;
         OpenMenu(menuKey, menuId);
+        if (!MenuVisible())
+        {
+            SetMenuVisible(true);
+        }
+
         try
         {
             for (int press = 0; press < maxPresses; press++)
@@ -498,10 +518,12 @@ public sealed class DsoClient : IDisposable
 
     private void SleepReadback(int realDelayMs)
     {
-        int delay = Math.Min(realDelayMs, _transport.KeyReadbackDelayMs);
-        if (delay > 0)
+        // Real hardware needs the requested key-processing/read-back delay (a 300 ms settle was
+        // clamped to 100 ms previously, which caused a second FN-4 press to double-toggle before
+        // the first change became visible). The simulator advertises 0 so tests stay fast.
+        if (_transport.KeyReadbackDelayMs > 0)
         {
-            Thread.Sleep(delay);
+            Thread.Sleep(realDelayMs);
         }
     }
 
@@ -604,10 +626,18 @@ public sealed class DsoClient : IDisposable
 
                 case DsoCommands.SubError:
                 {
-                    // Remember the failure but keep reading until SUB_END so no stale frame remains
-                    // queued for the next waveform request.
+                    // A physical DSO5072P answers a single-channel request that has no queued frame
+                    // with just 0x82 03 <ch> and no SUB_END frame. Fail immediately in that case so
+                    // the error frame is consumed and the caller does not wait for a timeout. For
+                    // "all channels" (source 4) the scope still terminates the stream with SUB_END
+                    // after its per-channel error/data frames, so keep reading until then.
                     int channel = payload[1];
                     pending.Remove(channel);
+                    if (source != DsoCommands.SourceAll && waves.Count == 0)
+                    {
+                        throw new DsoNoDataException($"The scope reported no waveform data for {WaveformSourceName(source)}. The channel may be off, there may be no new acquisition queued, or the acquisition is stopped.");
+                    }
+
                     break;
                 }
 

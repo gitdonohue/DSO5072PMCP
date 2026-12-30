@@ -188,6 +188,7 @@
                             <Grid.RowDefinitions>
                                 <RowDefinition Height="Auto" />
                                 <RowDefinition Height="Auto" />
+                                <RowDefinition Height="Auto" />
                             </Grid.RowDefinitions>
                             <Grid Padding="16,11,12,7" ColumnSpacing="8">
                                 <Grid.ColumnDefinitions>
@@ -203,13 +204,27 @@
                                     <Border x:Name="ApproxBadge" Background="#FF3A2B0D" CornerRadius="99" Padding="9,3" VerticalAlignment="Center" Visibility="Collapsed">
                                         <TextBlock Text="APPROX · SCREEN" FontSize="10.5" FontWeight="SemiBold" Foreground="#FFFCD34D" />
                                     </Border>
+                                    <Border x:Name="CompositeBadge" Background="#FF122A44" BorderBrush="#FF1F4466" BorderThickness="1"
+                                            CornerRadius="99" Padding="9,3" VerticalAlignment="Center" Visibility="Collapsed"
+                                            ToolTipService.ToolTip="The scope is returning channels one at a time while free-running. The visible channels were merged from consecutive reads; measurements apply to each channel's latest trace.">
+                                        <TextBlock Text="MERGED READS" FontSize="10.5" FontWeight="SemiBold" Foreground="#FF7DD3FC" />
+                                    </Border>
+                                    <Border x:Name="DepthBadge" Background="#FF241C40" BorderBrush="#FF453575" BorderThickness="1"
+                                            CornerRadius="99" Padding="9,3" VerticalAlignment="Center" Visibility="Collapsed"
+                                            ToolTipService.ToolTip="Scope memory depth is set above 4K (20K or 40K). The waveform view shows the calibrated on-screen record window of that acquisition (points per division increase with the depth setting).">
+                                        <TextBlock x:Name="DepthBadgeText" Text="MEMORY · 20K" FontSize="10.5" FontWeight="SemiBold" Foreground="#FFC4B5FD" />
+                                    </Border>
                                 </StackPanel>
                                 <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6">
+                                    <Button x:Name="FullBufferButton" Content="Full buffer" Style="{StaticResource SmallButtonStyle}"
+                                            Click="FullBufferButton_Click" IsEnabled="False" Visibility="Collapsed"
+                                            ToolTipService.ToolTip="Read the complete deep-memory record (20K/40K) and show it in the overview strip below. Briefly stops acquisition (about 1–2 s), then resumes Run." />
                                     <Button x:Name="ExportCsvButton" Content="Export CSV" Style="{StaticResource SmallButtonStyle}" Click="ExportCsvButton_Click" IsEnabled="False" />
                                     <Button x:Name="RefreshWaveformButton" Content="↻" Style="{StaticResource SmallButtonStyle}" Click="RefreshWaveformButton_Click" ToolTipService.ToolTip="Capture a fresh waveform" />
                                 </StackPanel>
                             </Grid>
                             <controls:WaveformPlot x:Name="WaveformPlotControl" Grid.Row="1" Height="384" Margin="10,0,10,10" />
+                            <controls:BufferOverview x:Name="BufferOverviewControl" Grid.Row="2" Height="92" Margin="10,0,10,10" Visibility="Collapsed" />
                         </Grid>
                     </Border>
 

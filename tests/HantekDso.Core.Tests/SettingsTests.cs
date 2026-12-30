@@ -56,6 +56,24 @@ public class SettingsTests
         Assert.True(settings.SideMenuVisible);
     }
 
+    [Theory]
+    [InlineData(0, "Stop", true)]
+    [InlineData(1, "Ready", false)]
+    [InlineData(2, "Auto", false)]
+    [InlineData(3, "Trig'd", false)]
+    [InlineData(4, "Scan", false)]
+    [InlineData(5, "Stop", true)]
+    [InlineData(6, "Armed", false)]
+    public void TriggerState_ZeroAndFiveBothMeanStopped(int value, string text, bool stopped)
+    {
+        SimulatedScope scope = new();
+        ScopeSettings settings = new(new ScopeSettings(scope.GetSettingsBytes()).Encode(("TRIG-STATE", value)));
+
+        Assert.Equal(value, settings.TriggerStateValue);
+        Assert.Equal(text, settings.TriggerStateText);
+        Assert.Equal(stopped, settings.IsStopped);
+    }
+
     [Fact]
     public void Encode_HandlesSigned16And64BitFields()
     {

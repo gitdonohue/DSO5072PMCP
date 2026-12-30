@@ -232,6 +232,10 @@ public sealed partial class WaveformPlot : UserControl
         {
             AddText("APPROX · FROM SCREEN", left + 10, top + plotH - 20, Color.FromArgb(255, 253, 211, 77), 10, 170, FontWeights.SemiBold);
         }
+        else if (snapshot.Origin == "full-buffer")
+        {
+            AddText("FULL-BUFFER VIEW", left + 10, top + plotH - 20, Color.FromArgb(255, 125, 211, 252), 10, 170, FontWeights.SemiBold);
+        }
 
         // Time labels along the bottom.
         AddText(ScopeFormat.Si(tMin, "s"), left, top + plotH + 6, TextMuted, 10, 90, FontWeights.Normal, TextAlignment.Left, MonoFont);
@@ -242,9 +246,11 @@ public sealed partial class WaveformPlot : UserControl
 
         AddText(ScopeFormat.Si(tMax, "s"), left + plotW - 90, top + plotH + 6, TextMuted, 10, 90, FontWeights.Normal, TextAlignment.Right, MonoFont);
 
-        // Acquisition badge in the bottom-right corner.
-        string badge = $"{snapshot.Traces[0].TimeSeconds.Length:N0} pts · {ScopeFormat.Si(SampleInterval(snapshot), "s")}/pt";
-        AddText(badge, left + plotW - 190, top + plotH - 20, TextMuted, 10, 180, FontWeights.Normal, TextAlignment.Right, MonoFont);
+        // Acquisition badge in the bottom-right corner; deep memory (20K/40K) is called out here too.
+        int depth = settings?.StoreDepthValue ?? 0;
+        string depthSuffix = depth > 0 ? $" · {ScopeFormat.DepthName(depth)} depth" : string.Empty;
+        string badge = $"{snapshot.Traces[0].TimeSeconds.Length:N0} pts · {ScopeFormat.Si(SampleInterval(snapshot), "s")}/pt{depthSuffix}";
+        AddText(badge, left + plotW - 280, top + plotH - 20, TextMuted, 10, 270, FontWeights.Normal, TextAlignment.Right, MonoFont);
     }
 
     private static double SampleInterval(WaveformSnapshot snapshot) =>

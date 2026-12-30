@@ -114,6 +114,37 @@ public sealed class ScopeSettings
 
     public double SampleInterval(int sampleCount) => SecondsPerDiv() / PointsPerDiv(sampleCount);
 
+    /// <summary>Number of points in the complete acquisition record: 4,000 / 20,000 / 40,000 (or 0 if the depth is not a stock value).</summary>
+    public int NominalRecordPoints => StoreDepthValue switch
+    {
+        0 => 4000,
+        2 => 20000,
+        4 => 40000,
+        _ => 0,
+    };
+
+    /// <summary>Number of points in the on-screen window (16 or 19.2 divisions at the current depth).</summary>
+    public int OnScreenWindowPoints =>
+        (int)Math.Round(PointsPerDiv() * ScreenDivisions, MidpointRounding.AwayFromZero);
+
+    /// <summary>
+    /// Index in the full acquisition record where the on-screen window starts. The record is centred
+    /// on the trigger; HORIZ-TRIGTIME shifts the displayed window by offset / sample interval.
+    /// </summary>
+    public int WindowStartIndex(int recordPoints)
+    {
+        int window = OnScreenWindowPoints;
+        if (recordPoints <= 0 || window <= 0)
+        {
+            return 0;
+        }
+
+        double dt = SecondsPerDiv() / PointsPerDiv();
+        double offsetSamples = dt > 0 ? HorizontalOffsetSeconds / dt : 0;
+        int start = (int)Math.Round((recordPoints - window) / 2.0 + offsetSamples, MidpointRounding.AwayFromZero);
+        return Math.Clamp(start, 0, Math.Max(0, recordPoints - window));
+    }
+
     /// <summary>Sample times in seconds relative to the trigger point.</summary>
     public double[] TimeAxis(int sampleCount)
     {
@@ -149,7 +180,12 @@ public sealed class ScopeSettings
 
     public int TriggerStateValue => (int)Get("TRIG-STATE");
     public string TriggerStateText => ScopeTables.TriggerStateText(TriggerStateValue);
-    public bool IsStopped => TriggerStateValue == 0;
+
+    /// <summary>
+    /// Both 0 and 5 mean Stop. Real DSO5072P hardware was observed reporting 5 after a
+    /// single-shot capture (the upstream table maps both values to "Stop").
+    /// </summary>
+    public bool IsStopped => TriggerStateValue is 0 or 5;
     public int TriggerTypeIndex => (int)Get("TRIG-TYPE");
     public int TriggerSourceIndex => (int)Get("TRIG-SRC");
     public int TriggerModeIndex => (int)Get("TRIG-MODE");

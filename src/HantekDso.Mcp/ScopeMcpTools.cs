@@ -1,10 +1,12 @@
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Globalization;
+using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using HantekDso.Core.Models;
 using HantekDso.Core.Protocol;
+using HantekDso.Core.Rendering;
 using HantekDso.Core.Services;
 using HantekDso.Core.Settings;
 using ModelContextProtocol;
@@ -30,6 +32,13 @@ public sealed class ScopeMcpTools
     {
         WriteIndented = false,
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+    };
+
+    private static readonly JsonSerializerOptions RenderJsonOptions = new(JsonSerializerDefaults.Web)
+    {
+        WriteIndented = true,
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+        Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
     };
 
     private readonly ScopeService _scope;
@@ -121,45 +130,355 @@ public sealed class ScopeMcpTools
             };
             int limit = Math.Clamp(maxPoints, 16, 5000);
             WaveformSnapshot snapshot = await _scope.CaptureWaveformAsync(sourceCode, allowScreenFallback, 15.0, "mcp", ct).ConfigureAwait(false);
-            ConnectionInfo? connection = _scope.Connection;
-
-            return new
-            {
-                captureId = snapshot.CaptureId,
-                timestamp = snapshot.Timestamp,
-                simulated = connection?.IsSimulated ?? false,
-                origin = snapshot.Origin,
-                approximate = snapshot.Approximate,
-                source = sourceCode switch { DsoCommands.SourceCh1 => "ch1", DsoCommands.SourceCh2 => "ch2", _ => "both" },
-                timebase = new
-                {
-                    index = snapshot.Settings.TimebaseIndex,
-                    secondsPerDiv = snapshot.Settings.SecondsPerDiv(),
-                    screenDivisions = snapshot.Settings.ScreenDivisions,
-                    horizontalOffsetSeconds = snapshot.Settings.HorizontalOffsetSeconds,
-                    note = "time values are relative to the trigger point (0 s = trigger)",
-                },
-                channels = snapshot.Traces.Select(trace =>
-                {
-                    int count = trace.TimeSeconds.Length;
-                    (double[] time, double[] volts) = Downsample(trace, limit);
-                    return new
-                    {
-                        label = trace.Label,
-                        channel = trace.Channel == 0 ? (int?)null : trace.Channel,
-                        voltsPerDiv = trace.VoltsPerDiv,
-                        sampleIntervalSeconds = trace.SampleIntervalSeconds,
-                        totalTimeSpanSeconds = count > 1 ? trace.TimeSeconds[^1] - trace.TimeSeconds[0] : 0,
-                        pointCount = count,
-                        measurements = MapMeasurements(trace.Measurements),
-                        samples = includeSamples ? new { returnedPoints = time.Length, time, volts } : null,
-                    };
-                }),
-                note = snapshot.Approximate
-                    ? "Approximate trace extracted from the scope's screen because the scope refused waveform reads (typically while stopped)."
-                    : null,
-            };
+            string sourceName = sourceCode switch { DsoCommands.SourceCh1 => "ch1", DsoCommands.SourceCh2 => "ch2", _ => "both" };
+            return BuildWaveformPayload(snapshot, sourceName, limit, includeSamples, cached: false);
         }, cancellationToken);
+
+    [McpServerTool(Name = "capture_full_buffer", Title = "Capture the complete deep-memory buffer")]
+    [Description("Capture the whole deep-memory acquisition record (4,000 / 20,000 / 40,000 points per enabled channel at 4K / 20K / 40K depth), not just the on-screen display window, and return calibrated time/voltage arrays for the full record plus the index range of the scope's on-screen window. On a physical DSO5072P this briefly stops acquisition (Run/Stop key), reads the scope application's channel buffers through the scope's read-only shell (firmware 3.40.0 required), and resumes Run; it takes about 1.5–3 s. The simulator returns the full synthetic record its display window is sampled from. maxPoints downsamples the returned arrays uniformly; measurements still use all record points.")]
+    public Task<string> CaptureFullBuffer(
+        [Description("Maximum returned points per channel (16–20000).")] int maxPoints = 1000,
+        [Description("Include the time and volts arrays. Set false for metadata/measurements only.")] bool includeSamples = true,
+        CancellationToken cancellationToken = default) =>
+        RunJsonAsync("capture_full_buffer", async ct =>
+        {
+            int limit = Math.Clamp(maxPoints, 16, 20000);
+            FullBufferSnapshot full = await _scope.CaptureFullBufferAsync("mcp", ct).ConfigureAwait(false);
+            return BuildFullBufferPayload(full, limit, includeSamples, cached: false);
+        }, cancellationToken);
+
+    [McpServerTool(Name = "get_last_capture", ReadOnly = true, Title = "Read the last cached capture")]
+    [Description("Return the samples and metadata of a capture already stored in the app's memory, without contacting the scope (no USB/shell traffic and no state change). which='waveform' (default) returns the last display-window snapshot from capture_waveform or live UI polling; it may be an approximate screenshot-extracted trace (check 'approximate'). which='full_buffer' returns the last complete deep-memory record from capture_full_buffer or the app's Full buffer overview. The app keeps one snapshot of each kind: a new capture replaces the previous one, and connect/disconnect clears them. maxPoints downsamples the returned arrays while measurements always use the full stored record. The response carries cached=true. Use scope_status to see which cached capture IDs are available.")]
+    public Task<string> GetLastCapture(
+        [Description("'waveform' (default) for the cached display-window snapshot, or 'full_buffer' for the cached complete deep-memory record.")] string which = "waveform",
+        [Description("Maximum returned points per channel. Defaults: 500 for waveform (clamped 16–5000), 1000 for full_buffer (clamped 16–20000).")] int? maxPoints = null,
+        [Description("Include the time and volts arrays. Set false for metadata and measurements only.")] bool includeSamples = true,
+        CancellationToken cancellationToken = default) =>
+        RunJsonAsync("get_last_capture", ct =>
+        {
+            string normalized = (which ?? string.Empty).Trim().ToLowerInvariant().Replace('-', '_').Replace(' ', '_');
+            if (normalized is "" or "waveform" or "wave" or "window")
+            {
+                WaveformSnapshot? snapshot = _scope.LastCapture;
+                if (snapshot is null)
+                {
+                    throw new DsoNoDataException("No cached waveform capture is available. Call capture_waveform first, or wait for the app's live poll to capture one.");
+                }
+
+                int limit = Math.Clamp(maxPoints ?? 500, 16, 5000);
+                return Task.FromResult<object>(BuildWaveformPayload(snapshot, WaveformSourceLabel(snapshot), limit, includeSamples, cached: true));
+            }
+
+            if (normalized is "full_buffer" or "fullbuffer" or "full" or "buffer" or "overview")
+            {
+                FullBufferSnapshot? full = _scope.LastFullBuffer;
+                if (full is null)
+                {
+                    throw new DsoNoDataException("No cached full-buffer capture is available. Call capture_full_buffer first, or press Full buffer in the app.");
+                }
+
+                int limit = Math.Clamp(maxPoints ?? 1000, 16, 20000);
+                return Task.FromResult<object>(BuildFullBufferPayload(full, limit, includeSamples, cached: true));
+            }
+
+            throw new ArgumentException($"Unknown capture kind '{which}'. Use 'waveform' or 'full_buffer'.");
+        }, cancellationToken);
+
+    [McpServerTool(Name = "render_last_capture", ReadOnly = true, Title = "Render the last cached capture as SVG or PNG")]
+    [Description("Generate a scope-style SVG or PNG image of the cached last capture without contacting the scope (no device I/O, no state change). which='waveform' (default) renders the cached display-window snapshot from capture_waveform or live UI polling (approximate traces stay flagged in the metadata); which='full_buffer' renders the cached complete deep-memory record as two panels — the full record with the on-screen window shaded, plus the window detail. format='png' (default) returns an MCP image content block (image/png) plus JSON metadata; format='svg' returns JSON metadata including the SVG markup. By default the image is also saved under %LOCALAPPDATA%\\HantekDso50xx\\captures and savedPath is returned (set save=false to skip). Missing caches return an error telling you to call capture_waveform or capture_full_buffer first; use get_last_capture for raw samples instead.")]
+    public Task<CallToolResult> RenderLastCapture(
+        [Description("'waveform' (default) for the cached display-window snapshot, or 'full_buffer' for the cached complete deep-memory record.")] string which = "waveform",
+        [Description("'png' (default) or 'svg'.")] string format = "png",
+        [Description("Also save the generated image under the HantekDso50xx captures folder and return savedPath.")] bool save = true,
+        CancellationToken cancellationToken = default) =>
+        RunAsync("render_last_capture", ct =>
+        {
+            string whichNorm = (which ?? string.Empty).Trim().ToLowerInvariant().Replace('-', '_').Replace(' ', '_');
+            string formatNorm = (format ?? string.Empty).Trim().ToLowerInvariant();
+            bool isWaveform;
+            if (whichNorm is "" or "waveform" or "wave" or "window")
+            {
+                isWaveform = true;
+            }
+            else if (whichNorm is "full_buffer" or "fullbuffer" or "full" or "buffer" or "overview")
+            {
+                isWaveform = false;
+            }
+            else
+            {
+                throw new ArgumentException($"Unknown capture kind '{which}'. Use 'waveform' or 'full_buffer'.");
+            }
+
+            bool isPng;
+            if (formatNorm is "" or "png")
+            {
+                isPng = true;
+            }
+            else if (formatNorm is "svg")
+            {
+                isPng = false;
+            }
+            else
+            {
+                throw new ArgumentException($"Unknown render format '{format}'. Use 'png' or 'svg'.");
+            }
+
+            if (isWaveform)
+            {
+                WaveformSnapshot snapshot = _scope.LastCapture
+                    ?? throw new DsoNoDataException("No cached waveform capture is available. Call capture_waveform first, or wait for the app's live poll to capture one.");
+                byte[]? png = isPng ? CaptureImageRenderer.RenderWaveformPng(snapshot) : null;
+                string? svg = isPng ? null : CaptureImageRenderer.RenderWaveformSvg(snapshot);
+                Dictionary<string, object?> metadata = new()
+                {
+                    ["cached"] = true,
+                    ["which"] = "waveform",
+                    ["format"] = isPng ? "png" : "svg",
+                    ["mimeType"] = isPng ? "image/png" : "image/svg+xml",
+                    ["width"] = CaptureImageRenderer.ImageWidth,
+                    ["height"] = isPng ? CaptureImageRenderer.WaveformPngHeight : CaptureImageRenderer.WaveformSvgHeight,
+                    ["simulated"] = _scope.Connection?.IsSimulated ?? false,
+                    ["captureId"] = snapshot.CaptureId,
+                    ["timestamp"] = snapshot.Timestamp,
+                    ["origin"] = snapshot.Origin,
+                    ["approximate"] = snapshot.Approximate,
+                    ["composite"] = snapshot.Composite,
+                    ["memoryDepth"] = ScopeFormat.DepthName(snapshot.Settings.StoreDepthValue),
+                    ["timebase"] = new
+                    {
+                        index = snapshot.Settings.TimebaseIndex,
+                        label = ScopeFormat.Timebase(snapshot.Settings.TimebaseIndex),
+                        secondsPerDiv = snapshot.Settings.SecondsPerDiv(),
+                        screenDivisions = snapshot.Settings.ScreenDivisions,
+                    },
+                    ["channels"] = snapshot.Traces.Select(t => new Dictionary<string, object?>
+                    {
+                        ["label"] = t.Label,
+                        ["channel"] = t.Channel,
+                        ["voltsPerDiv"] = t.VoltsPerDiv,
+                        ["pointCount"] = t.TimeSeconds.Length,
+                    }).ToArray(),
+                };
+                return Task.FromResult(BuildRenderResult(metadata, isPng, png, svg, save, $"waveform-{snapshot.CaptureId}"));
+            }
+
+            {
+                FullBufferSnapshot full = _scope.LastFullBuffer
+                    ?? throw new DsoNoDataException("No cached full-buffer capture is available. Call capture_full_buffer first, or press Full buffer in the app.");
+                byte[]? png = isPng ? CaptureImageRenderer.RenderFullBufferPng(full) : null;
+                string? svg = isPng ? null : CaptureImageRenderer.RenderFullBufferSvg(full);
+                Dictionary<string, object?> metadata = new()
+                {
+                    ["cached"] = true,
+                    ["which"] = "full_buffer",
+                    ["format"] = isPng ? "png" : "svg",
+                    ["mimeType"] = isPng ? "image/png" : "image/svg+xml",
+                    ["width"] = CaptureImageRenderer.ImageWidth,
+                    ["height"] = isPng ? CaptureImageRenderer.FullBufferPngHeight : CaptureImageRenderer.FullBufferSvgHeight,
+                    ["simulated"] = _scope.Connection?.IsSimulated ?? false,
+                    ["captureId"] = full.CaptureId,
+                    ["timestamp"] = full.Timestamp,
+                    ["origin"] = full.Origin,
+                    ["memoryDepth"] = ScopeFormat.DepthName(full.Settings.StoreDepthValue),
+                    ["recordPoints"] = full.RecordPoints,
+                    ["sampleIntervalSeconds"] = full.SampleIntervalSeconds,
+                    ["recordDurationSeconds"] = full.RecordDurationSeconds,
+                    ["windowStartIndex"] = full.WindowStartIndex,
+                    ["windowPointCount"] = full.WindowPointCount,
+                    ["timebase"] = new
+                    {
+                        index = full.Settings.TimebaseIndex,
+                        label = ScopeFormat.Timebase(full.Settings.TimebaseIndex),
+                        secondsPerDiv = full.Settings.SecondsPerDiv(),
+                        screenDivisions = full.Settings.ScreenDivisions,
+                    },
+                    ["channels"] = full.Traces.Select(t => new Dictionary<string, object?>
+                    {
+                        ["label"] = t.Label,
+                        ["channel"] = t.Channel,
+                        ["voltsPerDiv"] = t.VoltsPerDiv,
+                        ["pointCount"] = t.Samples.Length,
+                    }).ToArray(),
+                };
+                return Task.FromResult(BuildRenderResult(metadata, isPng, png, svg, save, $"fullbuffer-{full.CaptureId}"));
+            }
+        }, cancellationToken);
+
+    private static CallToolResult BuildRenderResult(Dictionary<string, object?> metadata, bool isPng, byte[]? png, string? svg, bool save, string fileStem)
+    {
+        string extension = isPng ? "png" : "svg";
+        string? savedPath = null;
+        string? saveError = null;
+        if (save)
+        {
+            try
+            {
+                Directory.CreateDirectory(ScopeService.CaptureDirectory);
+                string path = Path.Combine(ScopeService.CaptureDirectory, $"{fileStem}.{extension}");
+                if (isPng && png is not null)
+                {
+                    File.WriteAllBytes(path, png);
+                }
+                else if (svg is not null)
+                {
+                    File.WriteAllText(path, svg);
+                }
+
+                savedPath = path;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                saveError = ex.Message;
+            }
+        }
+
+        if (savedPath is not null)
+        {
+            metadata["savedPath"] = savedPath;
+        }
+
+        if (saveError is not null)
+        {
+            metadata["saveError"] = saveError;
+        }
+
+        if (isPng)
+        {
+            metadata["note"] = "PNG rendered from the cached snapshot in the app's memory; no device I/O was performed.";
+            return new CallToolResult
+            {
+                Content =
+                [
+                    ImageContentBlock.FromBytes(png!, "image/png"),
+                    new TextContentBlock { Text = JsonSerializer.Serialize(metadata, JsonOptions) },
+                ],
+            };
+        }
+
+        metadata["note"] = "SVG markup rendered from the cached snapshot in the app's memory; no device I/O was performed.";
+        metadata["svg"] = svg;
+        return new CallToolResult
+        {
+            Content = [new TextContentBlock { Text = JsonSerializer.Serialize(metadata, RenderJsonOptions) }],
+        };
+    }
+
+    private static string WaveformSourceLabel(WaveformSnapshot snapshot)
+    {
+        bool has1 = snapshot.Traces.Any(t => t.Channel == 1);
+        bool has2 = snapshot.Traces.Any(t => t.Channel == 2);
+        return has1 && has2 ? "both" : has1 ? "ch1" : has2 ? "ch2" : "unknown";
+    }
+
+    private object BuildWaveformPayload(WaveformSnapshot snapshot, string sourceName, int limit, bool includeSamples, bool cached)
+    {
+        ConnectionInfo? connection = _scope.Connection;
+        return new
+        {
+            captureId = snapshot.CaptureId,
+            timestamp = snapshot.Timestamp,
+            cached = cached ? true : (bool?)null,
+            simulated = connection?.IsSimulated ?? false,
+            origin = snapshot.Origin,
+            approximate = snapshot.Approximate,
+            composite = snapshot.Composite,
+            source = sourceName,
+            timebase = new
+            {
+                index = snapshot.Settings.TimebaseIndex,
+                secondsPerDiv = snapshot.Settings.SecondsPerDiv(),
+                screenDivisions = snapshot.Settings.ScreenDivisions,
+                horizontalOffsetSeconds = snapshot.Settings.HorizontalOffsetSeconds,
+                note = "time values are relative to the trigger point (0 s = trigger)",
+            },
+            memoryDepth = ScopeFormat.DepthName(snapshot.Settings.StoreDepthValue),
+            memoryDepthValue = snapshot.Settings.StoreDepthValue,
+            channels = snapshot.Traces.Select(trace =>
+            {
+                int count = trace.TimeSeconds.Length;
+                (double[] time, double[] volts) = Downsample(trace, limit);
+                return new
+                {
+                    label = trace.Label,
+                    channel = trace.Channel == 0 ? (int?)null : trace.Channel,
+                    voltsPerDiv = trace.VoltsPerDiv,
+                    sampleIntervalSeconds = trace.SampleIntervalSeconds,
+                    totalTimeSpanSeconds = count > 1 ? trace.TimeSeconds[^1] - trace.TimeSeconds[0] : 0,
+                    pointCount = count,
+                    measurements = MapMeasurements(trace.Measurements),
+                    samples = includeSamples ? new { returnedPoints = time.Length, time, volts } : null,
+                };
+            }),
+            note = snapshot.Approximate
+                ? "Approximate trace extracted from the scope's screen because the scope refused waveform reads (typically while stopped)."
+                : snapshot.Composite
+                    ? "Channels were combined from consecutive waveform reads (or a recent trace was carried over) because the scope returned only one channel per acquisition in its current free-running state."
+                    : cached
+                        ? "Cached snapshot from the app's memory; no device I/O was performed."
+                        : null,
+        };
+    }
+
+    private object BuildFullBufferPayload(FullBufferSnapshot full, int limit, bool includeSamples, bool cached)
+    {
+        ConnectionInfo? connection = _scope.Connection;
+        WaveformSnapshot whole = full.SliceToSnapshot(0, full.RecordPoints, computeMeasurements: true);
+        int lastWindowIndex = Math.Min(full.RecordPoints - 1, full.WindowStartIndex + full.WindowPointCount - 1);
+        string originNote = connection?.IsSimulated == true
+            ? "Simulated full record; the synthetic display window is a slice of this buffer."
+            : "Complete record read from the scope application's RAM while acquisition was briefly stopped and resumed. Hardware full-buffer capture requires stock firmware 3.40.0.";
+
+        return new
+        {
+            captureId = full.CaptureId,
+            timestamp = full.Timestamp,
+            cached = cached ? true : (bool?)null,
+            simulated = connection?.IsSimulated ?? false,
+            origin = full.Origin,
+            memoryDepth = ScopeFormat.DepthName(full.Settings.StoreDepthValue),
+            memoryDepthValue = full.Settings.StoreDepthValue,
+            recordPoints = full.RecordPoints,
+            sampleIntervalSeconds = full.SampleIntervalSeconds,
+            recordDurationSeconds = full.RecordDurationSeconds,
+            timebase = new
+            {
+                index = full.Settings.TimebaseIndex,
+                secondsPerDiv = full.Settings.SecondsPerDiv(),
+                screenDivisions = full.Settings.ScreenDivisions,
+                horizontalOffsetSeconds = full.Settings.HorizontalOffsetSeconds,
+                label = ScopeFormat.Timebase(full.Settings.TimebaseIndex),
+                note = "Full-record time values are relative to the trigger point (0 s = trigger at recordPoints / 2). The scope's displayed window is offset by HORIZ-TRIGTIME.",
+            },
+            onScreenWindow = new
+            {
+                startIndex = full.WindowStartIndex,
+                pointCount = full.WindowPointCount,
+                startTimeSeconds = full.TimeAt(full.WindowStartIndex),
+                endTimeSeconds = full.TimeAt(lastWindowIndex),
+                startFraction = full.RecordPoints > 0 ? full.WindowStartIndex / (double)full.RecordPoints : 0,
+                widthFraction = full.RecordPoints > 0 ? full.WindowPointCount / (double)full.RecordPoints : 0,
+            },
+            channels = whole.Traces.Select(trace =>
+            {
+                int count = trace.TimeSeconds.Length;
+                (double[] time, double[] volts) = Downsample(trace, limit);
+                return new
+                {
+                    label = trace.Label,
+                    channel = trace.Channel,
+                    voltsPerDiv = trace.VoltsPerDiv,
+                    sampleIntervalSeconds = trace.SampleIntervalSeconds,
+                    totalTimeSpanSeconds = count > 1 ? trace.TimeSeconds[^1] - trace.TimeSeconds[0] : 0,
+                    pointCount = count,
+                    measurements = MapMeasurements(trace.Measurements),
+                    samples = includeSamples ? new { returnedPoints = time.Length, time, volts } : null,
+                };
+            }),
+            note = cached
+                ? originNote + " Cached snapshot from the app's memory; no device I/O was performed."
+                : originNote,
+        };
+    }
 
     [McpServerTool(Name = "get_screenshot", Title = "Capture the scope screen")]
     [Description("Fetch the scope's 800×480 display as a PNG image (image content block) plus JSON metadata. If savePng=true the PNG is also written to the HantekDso50xx captures folder and its path is returned. Useful for reading menus, soft keys and checking what the physical front panel shows.")]
@@ -192,7 +511,7 @@ public sealed class ScopeMcpTools
             {
                 Content =
                 [
-                    new ImageContentBlock { Data = png, MimeType = "image/png" },
+                    ImageContentBlock.FromBytes(png, "image/png"),
                     new TextContentBlock { Text = metadata },
                 ],
             };
@@ -346,6 +665,18 @@ public sealed class ScopeMcpTools
                 timestamp = status.LastCaptureAt,
                 approximate = status.LastCaptureApproximate,
             },
+            lastFullBuffer = _scope.LastFullBuffer is { } fullBuffer
+                ? new
+                {
+                    captureId = fullBuffer.CaptureId,
+                    timestamp = fullBuffer.Timestamp,
+                    memoryDepth = ScopeFormat.DepthName(fullBuffer.Settings.StoreDepthValue),
+                    recordPoints = fullBuffer.RecordPoints,
+                    windowStartIndex = fullBuffer.WindowStartIndex,
+                    windowPointCount = fullBuffer.WindowPointCount,
+                    channels = fullBuffer.Traces.Select(t => t.Label),
+                }
+                : null,
             lastScreenshotAt = lastScreenshot,
             settings = settings is null ? null : BuildSettingsView(settings, false),
             hint = status.Connected

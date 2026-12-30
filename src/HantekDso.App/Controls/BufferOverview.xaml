@@ -1,0 +1,36 @@
+<UserControl
+    x:Class="HantekDso.App.Controls.BufferOverview"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    IsTabStop="False">
+
+    <Border x:Name="Frame"
+            Background="#FF070D18"
+            BorderBrush="#FF172236"
+            BorderThickness="1"
+            CornerRadius="9"
+            SizeChanged="Frame_SizeChanged"
+            PointerPressed="Frame_PointerPressed"
+            PointerMoved="Frame_PointerMoved"
+            PointerReleased="Frame_PointerReleased"
+            PointerCanceled="Frame_PointerReleased"
+            PointerCaptureLost="Frame_PointerCaptureLost"
+            DoubleTapped="Frame_DoubleTapped"
+            ToolTipService.ToolTip="Complete captured record. The solid box is the portion shown in the main plot — drag it to pan through the full buffer. The dashed outline is the scope's on-screen window. Double-click to return to the scope window.">
+        <Grid>
+            <Canvas x:Name="OverviewCanvas" IsHitTestVisible="False" />
+            <Grid Margin="10,5,10,0" VerticalAlignment="Top" IsHitTestVisible="False">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <TextBlock x:Name="BufferLabel" Text="FULL BUFFER"
+                           FontSize="10" FontWeight="SemiBold" CharacterSpacing="50"
+                           Foreground="{StaticResource TextMutedBrush}" VerticalAlignment="Center" />
+                <TextBlock x:Name="ViewLabel" Grid.Column="1" Text="VIEW"
+                           FontSize="10" FontWeight="SemiBold"
+                           Foreground="{StaticResource AccentBrush}" VerticalAlignment="Center" />
+            </Grid>
+        </Grid>
+    </Border>
+</UserControl>
