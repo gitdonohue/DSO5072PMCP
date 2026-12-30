@@ -16,13 +16,13 @@ The scope enumerates as:
 
 The same interface is used by Hantek's Windows Scope application. **Only one program can open it at a time.** Close Hantek Scope, any Python `hantek-dso` client, the WinUI app, or the stdio CLI before using another.
 
-> Hardware validation note: this repository was developed without a physical scope attached. The protocol behavior comes from the reverse-engineered documentation and hardware tests of the upstream project on a DSO5102P (firmware 3.40.0). The Windows transport implementations follow the driver descriptors/IOCTLs but have not been exercised against a real DSO5072P in this environment. Treat the first hardware connection as bring-up and report/record what you see (`probe` and `app.log` help).
+> **Hardware validation (DSO5072P, Windows 11 build 26300):** the WinUSB transport, settings/waveform/screenshot parsing, safe writes, key-driven timebase/trigger-mode/acquire changes, single-shot stop plus screen fallback, and the WinUI/MCP flows were validated on a physical DSO5072P on 2026-12-30. Hantek's `dstusb` package installed and bound on that machine but its kernel driver failed to load under VBS/HVCI (`0xC000026C`, problem code 39), so the validated binding is **WinUSB**. Details and test notes are in the top-level `README.md`.
 
 ## 2. Choose one driver path
 
 The app auto-detects both paths. Bind **one** of the following drivers to the scope:
 
-### Option A — Hantek's official DSO5000P driver (default recommendation)
+### Option A — Hantek's official DSO5000P driver (if it loads on your system)
 
 Hantek distributes the DSO5000P driver (`dstusb.sys`, Device Manager name **Measurement Device**) with Scope software or as a standalone driver download from the DSO5000P product page. The driver installs the `Oscilloscope` service and exposes the DOS device **`\\.\Ezusb-0`**.
 
@@ -47,9 +47,21 @@ Install steps:
 
 The driver files from the official package used for reference are `dstusb.inf`, `dstusbAMD64.Sys` and `dstusb.cat` (driver version 3.4.7.000). The app deliberately does **not** redistribute or install drivers.
 
-### Option B — WinUSB (Zadig)
+**Known issue on hardened Windows 11 systems:** on the validation machine, `pnputil /add-driver dstusb.inf /install` staged and bound the package, but Windows reported `CM_PROB_DRIVER_FAILED_LOAD` (problem code 39) and Kernel-PnP status `0xC000026C` (`\Driver\Oscilloscope failed to load`) with VBS/HVCI (Memory Integrity) enabled. `\\.\Ezusb-0` never appeared. If you see the same, uninstall that package and use the WinUSB option below:
 
-Use this if you prefer Microsoft's inbox WinUSB driver, do not want to install Hantek's legacy driver, or are already using WinUSB/libusb tooling. Replacing the driver means Hantek's original Scope software will no longer see the scope until you reinstall the Hantek driver.
+```powershell
+# Elevated PowerShell; adjust oemNN.inf to the published name from `pnputil /enum-drivers`
+pnputil /delete-driver oem72.inf /uninstall
+pnputil /scan-devices
+```
+
+The `DstUsbTransport` code path in this repository has not yet been exercised against working hardware; treat it as untested until a system loads `dstusb` successfully.
+
+### Option B — WinUSB (Zadig or the local WinUSB package)
+
+Use this if you prefer Microsoft's inbox WinUSB driver, do not want to install Hantek's legacy driver, or hit the driver-load failure above. Replacing the driver means Hantek's original Scope software will no longer see the scope until you reinstall the Hantek driver.
+
+#### B1. Zadig (GUI)
 
 1. Download and run [Zadig](https://zadig.akeo.ie/) as administrator.
 2. Enable **Options → List All Devices**.
@@ -57,6 +69,24 @@ Use this if you prefer Microsoft's inbox WinUSB driver, do not want to install H
 4. Choose target driver **WinUSB** and click **Replace Driver** (or Install Driver).
 5. The app now detects the interface through SetupAPI/WinUSB and lists **USB · WinUSB device**.
 6. To revert, open Device Manager, right-click the device → **Uninstall device** (optionally “Attempt to remove the driver”), then rescan and install the Hantek driver again.
+
+#### B2. Local WinUSB package (command line, used for validation)
+
+`tools/windows/winusb/Install-HantekWinUsb.ps1` automates the same binding without Zadig's GUI:
+
+```powershell
+# Elevated PowerShell, from the repository root
+powershell -ExecutionPolicy Bypass -File tools\windows\winusb\Install-HantekWinUsb.ps1
+```
+
+What it does:
+
+1. Copies `HantekDsoWinUsb.inf` + `.cdf` to a temp folder and builds a catalog with the Windows SDK `makecat.exe`.
+2. Creates (or reuses) a self-signed code-signing certificate **`CN=HantekDSO Local WinUSB Package`** in `LocalMachine\My`, exports it, and trusts it on this PC in `LocalMachine\Root` and `LocalMachine\TrustedPublisher`. This trust is local to the machine; remove the certificate from those stores if you no longer want to trust packages signed by it.
+3. Signs `HantekDsoWinUsb.cat` with `signtool.exe`.
+4. Runs `pnputil /add-driver HantekDsoWinUsb.inf /install`, which binds the inbox `winusb.sys` driver to `USB\VID_049F&PID_505A`, and prints the resulting PnP state.
+
+Requirements: administrator PowerShell, Windows SDK signing tools (`makecat.exe`, `signtool.exe` under `Windows Kits\10\bin`), and the Windows PowerShell `PKI` module. If the device still uses another driver afterwards, remove the old package (as shown above) or use Device Manager → **Update driver → Browse** to the generated package, then rescan. On the validation machine this produced `Status: OK`, class `USBDevice`, service `WINUSB`, and the app immediately listed `USB · WinUSB device`.
 
 The app's `WinUsbTransport` uses native WinUSB APIs (`WinUsb_Initialize`, `WinUsb_QueryInterfaceSettings`, `WinUsb_QueryPipe`, overlapped `WinUsb_ReadPipe`/`WinUsb_WritePipe`, `WinUsb_ResetPipe`) — no libusb DLL or third-party USB package is required.
 
@@ -85,7 +115,8 @@ dotnet run --project src\HantekDso.Cli -- probe --device auto
 | `No Hantek DSO5000-series scope was found on USB` | Scope powered and fully booted; cable in the **rear USB-B** port; data cable (not charge-only); try another port/cable; confirm `049F:505A` appears in Device Manager (View → Show hidden devices / Devices by connection). |
 | Device shows a yellow warning icon in Device Manager | Install the Hantek `dstusb.inf` or bind WinUSB with Zadig. A generic “USB Serial Device” / CDC driver will not work with this protocol. |
 | `Could not open \\.\Ezusb-0 ...` | The Hantek driver is not installed, the scope is unplugged, or another program holds the device. Close Hantek Scope, this app's other instance, and the stdio CLI, then retry. |
-| `... could not be opened through WinUSB` | The interface matched `049F:505A`, but WinUSB is not its active driver. Either bind WinUSB with Zadig, or (if the Hantek `dstusb` driver is installed) close the program that already owns the device and use the `dstusb` path. |
+| `... could not be opened through WinUSB` | The interface matched `049F:505A`, but WinUSB is not its active driver. Bind WinUSB (Zadig or `tools\windows\winusb\Install-HantekWinUsb.ps1`), or (if the Hantek `dstusb` driver is loaded) close the program that already owns the device and use the `dstusb` path. |
+| `pnputil /add-driver dstusb.inf /install` succeeds but Device Manager shows problem code 39 / `CM_PROB_DRIVER_FAILED_LOAD` | Windows could not load `dstusbAMD64.SYS` (observed under VBS/HVCI with status `0xC000026C`). Remove that package and bind WinUSB instead (Option B). |
 | `The scope does not answer` after the device opened | The first frame after claiming the interface is often lost (the client pings up to 10 times automatically). If it still fails: check you are on the rear port, the scope is running, and no other program owns the interface. Check `%LOCALAPPDATA%\HantekDso50xx\app.log`. |
 | Works briefly, then timeouts | Long settings writes restart the scope's acquisition threads (~300 ms); the client waits and re-syncs. Reduce background polling or close other scope software. |
 | USB device opens but every transfer times out with the `dstusb` driver | A hardware/firmware revision may number the internal pipes differently. Set environment variables `HANTEK_DSO_PIPE_OUT` and `HANTEK_DSO_PIPE_IN` to the pipe indexes reported by the driver (0..15), restart the app, and retry. Record the values if you find a working combination. |
@@ -104,3 +135,4 @@ dotnet run --project src\HantekDso.Cli -- probe --device auto
 - Command `0x11` settings writes are restricted to fields verified safe. Writing `HORIZ-TB` directly is ignored; writing `TRIG-MODE` directly is ignored; writing memory depth directly can freeze/reboot the scope, so the tools use front-panel keys for those.
 - The factory/debug marker `'C'` (which includes a root shell) is never used.
 - Deep memory readings (512K/1M/2M) are not enabled in stock firmware 3.40.0 and are deliberately refused by the write guard.
+- **Hardware-observed behavior built into the client:** after a single-shot capture the DSO5072P reported `TRIG-STATE = 5` (the client treats both `0` and `5` as Stop). Side-menu soft keys (`FN-1…FN-6`) are ignored while the side panel is hidden, so key-driven setters ensure the target menu is visible before pressing soft keys and wait the full ~300 ms settle before reading back. A first key-down immediately after showing a menu, or reading back too early, can otherwise double-toggle a setting.

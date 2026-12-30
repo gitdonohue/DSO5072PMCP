@@ -148,6 +148,7 @@ Response shape:
   "simulated": true,
   "origin": "mcp",
   "approximate": false,
+  "composite": false,
   "source": "both",
   "timebase": { "index": 15, "secondsPerDiv": 0.0002, "screenDivisions": 16, "horizontalOffsetSeconds": 0, "note": "..." },
   "channels": [
@@ -171,6 +172,7 @@ Response shape:
 
 - `time` is in seconds relative to the trigger point (0 s = trigger); the first/last samples span the displayed window (~±8 divisions or ±9.6 when the menu is hidden).
 - `origin` is `"mcp"` for normal reads, `"screen-fallback"` when approximate; `approximate: true` flags the fallback. The numbers themselves are not otherwise marked, so always check this flag.
+- `composite: true` means the scope did not return all enabled channels in one reply (its free-running/untriggered behavior can alternate CH1-only and CH2-only responses). `capture_waveform` retries up to four reads and combines the channels, or carries forward the most recent trace for a still-missing channel, so `both` normally returns both CH1 and CH2 even in that state. A `note` explains the merge. Treat the two traces as coming from consecutive acquisitions rather than one simultaneous sample clock when `composite` is true; triggering the scope normally restores single-acquisition `composite: false` results.
 - `measurements` is omitted when fewer than four samples are available; timing fields (`frequencyHz`, `periodSeconds`, `positiveWidthSeconds`, `dutyCyclePercent`, `riseTimeSeconds`) are omitted for DC/flat traces.
 - Errors: not connected, channel off/stopped with fallback disabled or nothing visible on screen, timeouts.
 
@@ -182,7 +184,7 @@ Response shape:
 
 Returns MCP content blocks:
 
-1. `image` (`mimeType: "image/png"`) — 800×480 framebuffer PNG.
+1. `image` (`mimeType: "image/png"`) — 800×480 framebuffer PNG, base64-encoded in `data` by the MCP SDK (`ImageContentBlock.FromBytes`).
 2. `text` — JSON metadata: `width`, `height`, `capturedAt`, `simulated`, `savedPath`, `mimeType`.
 
 The scope's screenshot transfer checksum is intentionally ignored because the live framebuffer can redraw mid-transfer; data length is verified to be exactly 768,000 bytes.
@@ -196,8 +198,8 @@ The scope's screenshot transfer checksum is intentionally ignored because the li
 
 Returns `action`, `completed`, `stopped`, `waitedMs`, `message`, `triggerState`.
 
-- `run`/`stop` press `CT-RS-KEY` only if a change is needed and poll settings until the expected state (2 s timeout).
-- `single` arms `CT-SINGLESEQ-KEY`. With `waitMs > 0` it polls until `TRIG-STATE = Stop`; a trigger timeout returns `completed: false, stopped: false` with an explanatory `message` (the capture stays armed). With `waitMs = 0` it returns immediately after a short read-back.
+- `run`/`stop` press `CT-RS-KEY` only if a change is needed and poll settings until the expected state (2 s timeout). Both `TRIG-STATE = 0` and `5` count as Stop; a physical DSO5072P reports `5` after single-shot capture.
+- `single` arms `CT-SINGLESEQ-KEY`. With `waitMs > 0` it polls until the scope is stopped; a trigger timeout returns `completed: false, stopped: false` with an explanatory `message` (the capture stays armed). With `waitMs = 0` it returns after the scope publishes the new trigger state (about 150 ms on real USB) instead of blocking. On real hardware the stopped scope then refuses waveform reads, so the next `capture_waveform` with `allowScreenFallback=true` returns `approximate: true`, `origin: "screen-fallback"`.
 - `autoset`, `force_trigger`, `trigger_50` send `CT-AUTOSET-KEY`, `TG-FORCE-KEY`, `TG-PHALF-KEY`.
 
 ### `set_channel`
@@ -259,6 +261,6 @@ Returns `pressed` (`code`, `name`, `description`), `menuId`, `triggerState`, and
 
 - Tools report expected errors as MCP tool errors with the underlying message (no stack traces): not connected, unknown device/id, invalid enum/range, no waveform data, transfer checksum mismatch, key/menu timeouts, etc.
 - The client prevents unsafe writes: `set_channel` and `set_trigger` can only touch the verified-safe 0x11 fields; timebase/depth/averages/trigger-mode always go through keys. There is **no** MCP tool for arbitrary `WriteSettings`, factory shell commands, calibration data, or firmware/debug commands.
-- `set_channel`/`set_trigger` changes read the live block before writing and re-read after writing, so stale values are never written back.
+- `set_channel`/`set_trigger` changes read the live block before writing and re-read after writing, so stale values are never written back. On a physical DSO5072P, `set_channel(offsetVolts=...)`, `set_trigger(levelVolts=...)`, `set_timebase`, `set_trigger(mode=...)` and `set_acquisition(mode/averages)` were exercised with all values restored afterwards.
 - The simulator is honest but synthetic: `simulated: true` appears in status/capture/screenshot metadata. Use `--simulator` / `connect_scope("simulator")` for exploration and tests, not for claims about physical signals.
 - Real hardware limitations (on-screen record only, stopped-scope fallback, 40K single-channel, unsupported stock deep memory) are inherited from the protocol; see the README's hardware-status section.
