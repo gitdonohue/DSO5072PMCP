@@ -1,5 +1,8 @@
 # Hantek DSO5000 Scope Workbench + MCP
 
+> [!WARNING]
+> This project has only been tested on a **DSO5072P** oscilloscope. Other DSO5000P-series models (such as the DSO5102P and DSO5202P) are expected to be compatible but have not been verified on hardware — use them at your own risk.
+
 A **WinUI 3 (C#)** desktop workbench and **Model Context Protocol (MCP)** server for the **Hantek DSO5072P** and other DSO5000P-series oscilloscopes (DSO5072P / DSO5102P / DSO5202P, firmware 3.40.0 protocol). It talks to the scope over the **rear USB-B device port** (`049F:505A`, bulk OUT `0x02`, bulk IN `0x81`).
 
 The app and MCP tools share one live instrument session: an AI agent can configure the scope or capture a waveform over MCP while the WinUI window updates in real time. A built-in DSO5072P simulator exercises the complete protocol, UI and MCP stack without hardware.
