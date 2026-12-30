@@ -83,6 +83,18 @@ dotnet publish src\HantekDso.Cli\HantekDso.Cli.csproj -c Release -r win-x64 --se
 
 The app project copies its compiled XAML (`.xbf`) and resource index (`.pri`) into the publish folder automatically (unpackaged WinUI needs these beside the executable). The published WinUI executable was smoke-tested against the simulator.
 
+### Microsoft Store package
+
+The Store identity reserved in Partner Center as **DSO5000 Scope Workbench** (Store ID `9NX0P8N01WK7`) lives in `src\HantekDso.App\Package.appxmanifest`, with tile assets under `src\HantekDso.App\Assets`. To build the self-contained x64 MSIX that matches it:
+
+```powershell
+pwsh -File tools\store\publish-store.ps1
+```
+
+This publishes the app with `StorePackage=true` (`WindowsPackageType=MSIX`, self-contained .NET and Windows App SDK) and writes an unsigned `.msix` under `artifacts\store\msix`, ready to upload on the Partner Center Packages page. Partner Center re-signs Store packages during certification. The tile/splash PNGs can be regenerated from the app icon with `tools\store\Generate-StoreAssets.ps1`.
+
+The app's privacy policy is in [PRIVACY.md](PRIVACY.md).
+
 ## Using the app
 
 - **Connection card** — pick a transport/device, press **Connect**, and read transport, connection time and simulator warnings.

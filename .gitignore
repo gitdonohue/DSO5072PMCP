@@ -2,9 +2,13 @@
 bin/
 obj/
 publish/
+AppPackages/
 TestResults/
 *.binlog
 *.log
+
+# Local tooling
+.openchamber/
 
 # Visual Studio / Rider / VS Code
 .vs/

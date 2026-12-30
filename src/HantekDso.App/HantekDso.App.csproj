@@ -12,9 +12,19 @@
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <Platform Condition="'$(Platform)' == ''">x64</Platform>
     <UseWinUI>true</UseWinUI>
-    <WindowsPackageType>None</WindowsPackageType>
-    <WindowsAppSDKSelfContained>false</WindowsAppSDKSelfContained>
-    <EnableMsixTooling>false</EnableMsixTooling>
+    <!-- Normal builds stay unpackaged (WindowsPackageType=None). Passing -p:StorePackage=true produces a
+         self-contained single-project MSIX that matches the Partner Center identity in Package.appxmanifest
+         (see tools/store/publish-store.ps1). -->
+    <StorePackage Condition="'$(StorePackage)' == ''">false</StorePackage>
+    <WindowsPackageType Condition="'$(StorePackage)' == 'true'">MSIX</WindowsPackageType>
+    <WindowsPackageType Condition="'$(StorePackage)' != 'true'">None</WindowsPackageType>
+    <WindowsAppSDKSelfContained Condition="'$(StorePackage)' == 'true'">true</WindowsAppSDKSelfContained>
+    <WindowsAppSDKSelfContained Condition="'$(StorePackage)' != 'true'">false</WindowsAppSDKSelfContained>
+    <EnableMsixTooling Condition="'$(StorePackage)' == 'true'">true</EnableMsixTooling>
+    <EnableMsixTooling Condition="'$(StorePackage)' != 'true'">false</EnableMsixTooling>
+    <SelfContained Condition="'$(StorePackage)' == 'true'">true</SelfContained>
+    <AppxPackageSigningEnabled Condition="'$(StorePackage)' == 'true'">false</AppxPackageSigningEnabled>
+    <GenerateAppxPackageOnBuild Condition="'$(StorePackage)' == 'true'">true</GenerateAppxPackageOnBuild>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <LangVersion>latest</LangVersion>
@@ -37,6 +47,10 @@
 
   <ItemGroup>
     <Content Include="Assets\app.ico" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(StorePackage)' == 'true'">
+    <Content Include="Assets\*.png" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
   <!-- Unpackaged WinUI apps need their compiled XAML (.xbf) and resource index (.pri) beside the
